@@ -1,0 +1,7 @@
+# Tested on Python 3.10. mediapipe brings its own OpenCV: do not add opencv-python, the two clash.
+mediapipe==1.4.0
+mujoco==3.17.0
+numpy==2.2.6
+# A saved classifier should be loaded with the version that trained it.
+scikit-learn==1.7.2
+joblib==1.6.0

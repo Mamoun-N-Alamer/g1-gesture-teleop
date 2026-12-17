@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Turns gestures into commands and sends them over UDP.
+
+python commands.py send       (camera + classifier; pair it with simulate.py)
+python commands.py receive    (prints commands instead of moving the robot)
+python commands.py test       (checks the filtering rules, no camera)
+"""
+import json
+import math
+import socket
+import sys
+import time
+
+from gestures import MIN_PROBA, SOFT_PROBA, camera_hands, classify, load_classifier, show
+from wave_detector import WaveDetector
+
+ADDRESS = ("127.0.0.1", 5005)
+# command: (frames needed, seconds between sends, repeat while held)
+RULES = {
+    "STOP": (2, 0.5, True),
+    "POINT": (5, 2.0, False),
+    "LIKE": (4, 2.5, False),
+    "SALUTE": (2, 0.25, True),  # streamed, so the robot holds it as long as you do
+    "PEACE": (4, 2.5, False),
+}
+COMMANDS = (*RULES, "WAVE", "DOUBLE_PEACE")
+SOFT = ("LIKE", "SALUTE", "PEACE", "DOUBLE_PEACE")
+SIDES = ("Left", "Right")
+DOUBLE_FRAMES, DOUBLE_COOLDOWN = 3, 2.5
+MAX_AGE = 0.5  # seconds; older packets are rejected
+
+
+class Gate:
+    """Debounces one hand. A single bad frame costs one count, not all of them."""
+
+    def __init__(self):
+        self.label, self.count, self.sent = None, 0, False
+        self.last = dict.fromkeys(RULES, float("-inf"))
+
+    def update(self, label, now):
+        """Return the command to send for this frame, or None."""
+        if label in (None, "OTHER") and self.count:
+            self.count -= 1
+            if not self.count:
+                self.label, self.sent = None, False
+            return None
+        if label not in RULES:
+            return None
+        if label != self.label:
+            self.label, self.count, self.sent = label, 0, False
+        frames, cooldown, repeat = RULES[label]
+        self.count = min(self.count + 1, frames)
+        if self.count >= frames and now - self.last[label] >= cooldown and (repeat or not self.sent):
+            self.sent, self.last[label] = True, now
+            return label
+        return None
+
+
+class Interpreter:
+    """Everything between the classifier and the network, so it can be tested."""
+
+    def __init__(self):
+        self.gates = {side: Gate() for side in SIDES}
+        self.waves = {side: WaveDetector() for side in SIDES}
+        self.both, self.both_sent, self.both_at = 0, False, float("-inf")
+
+    def update(self, hands, now):
+        """hands: dicts with side, label, confidence, wrist_x, wrist_y.
+
+        Returns a list of (command, hand, hand_y, confidence).
+        """
+        seen = {h["side"]: h for h in hands}
+        double = all(side in seen and seen[side]["label"] == "PEACE" for side in SIDES)
+        if double:
+            self.both += 1
+        else:
+            self.both, self.both_sent = 0, False
+
+        out = []
+        for side in SIDES:
+            gate, wave, hand = self.gates[side], self.waves[side], seen.get(side)
+            if hand is None:
+                wave.update(None, now)
+                gate.update(None, now)
+                continue
+            if double:
+                continue
+            label = hand["label"]
+            # Only an open or unrecognised hand can wave.
+            if label in ("STOP", "OTHER"):
+                if wave.update(hand["wrist_x"], now):
+                    out.append(("WAVE", side.upper(), hand["wrist_y"], 1.0))
+                    continue
+                if label == "STOP" and wave.is_moving(now):
+                    label = None
+            command = gate.update(label, now)
+            if command:
+                out.append((command, side.upper(), hand["wrist_y"], hand["confidence"]))
+
+        if (double and self.both >= DOUBLE_FRAMES and not self.both_sent
+                and now - self.both_at >= DOUBLE_COOLDOWN):
+            self.both_sent, self.both_at = True, now
+            confidence = min(seen[side]["confidence"] for side in SIDES)
+            out.append(("DOUBLE_PEACE", "BOTH", 0.5, confidence))
+
+        stops = [item for item in out if item[0] == "STOP"]
+        return stops or out  # STOP wins over everything in the same frame
+
+
+def check(data, now):
+    """Return (message, None) for a good packet, else (None, reason)."""
+    try:
+        message = json.loads(data)
+        command, hand = message["command"], message["hand"]
+        hand_y = float(message["hand_y"])
+        confidence = float(message["confidence"])
+        age = now - float(message["timestamp"])
+    except (ValueError, KeyError, TypeError):
+        return None, "bad packet"
+    if command not in COMMANDS:
+        return None, "unknown command"
+    if hand not in ("LEFT", "RIGHT", "BOTH") or not math.isfinite(hand_y):
+        return None, "bad packet"
+    if not -0.1 <= age <= MAX_AGE:
+        return None, "stale"
+    if not (SOFT_PROBA if command in SOFT else MIN_PROBA) <= confidence <= 1:
+        return None, "low confidence"
+    return {"command": command, "hand": hand, "hand_y": hand_y}, None
+
+
+def send():
+    model = load_classifier()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    interpreter, last = Interpreter(), "-"
+    for frame, hands in camera_hands():
+        for hand in hands:
+            hand["label"], hand["confidence"] = classify(model, hand["vector"])
+        for command, side, hand_y, confidence in interpreter.update(hands, time.monotonic()):
+            packet = {"command": command, "hand": side, "hand_y": round(hand_y, 3),
+                      "confidence": confidence, "timestamp": time.time()}
+            sock.sendto(json.dumps(packet).encode(), ADDRESS)
+            last = f"{side} {command}"
+        for line, hand in enumerate(hands, 1):
+            show(frame, f"{hand['side']}: {hand['label']} {hand['confidence']:.2f}", line)
+        show(frame, f"sent: {last}", 3)
+
+
+def receive():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(ADDRESS)
+    print("Listening on", ADDRESS, "(Ctrl+C to quit)")
+    while True:
+        message, reason = check(sock.recv(1024), time.time())
+        text = f"{message['command']} {message['hand']}" if message else f"rejected: {reason}"
+        print(time.strftime("%H:%M:%S"), text, flush=True)
+
+
+def test():
+    def hand(side, label, x=0.5):
+        return {"side": side, "label": label, "confidence": 0.9, "wrist_x": x, "wrist_y": 0.4}
+
+    def play(frames):
+        interpreter, sent = Interpreter(), []
+        for i, hands in enumerate(frames):
+            sent += [item[0] for item in interpreter.update(hands, i / 30)]
+        return sent
+
+    assert play([[hand("Right", "POINT")]] * 30) == ["POINT"]
+    flicker = ["POINT"] * 4 + ["OTHER"] + ["POINT"] * 3
+    assert play([[hand("Right", label)] for label in flicker]) == ["POINT"]
+    assert play([[hand("Left", "PEACE"), hand("Right", "PEACE")]] * 20) == ["DOUBLE_PEACE"]
+    waving = [[hand("Right", "STOP", 0.5 + 0.1 * math.sin(2 * math.pi * 2 * i / 30))]
+              for i in range(40)]
+    assert "WAVE" in play(waving)
+    assert set(play([[hand("Right", "STOP")]] * 40)) == {"STOP"}
+    assert play([[hand("Left", "STOP"), hand("Right", "LIKE")]] * 3) == ["STOP"]
+
+    good = {"command": "LIKE", "hand": "LEFT", "hand_y": 0.3,
+            "confidence": 0.75, "timestamp": 100.0}
+    assert check(json.dumps(good), 100.1)[0]["command"] == "LIKE"
+    assert check(json.dumps(good), 101.0) == (None, "stale")
+    assert check(json.dumps({**good, "command": "BACKFLIP"}), 100.1)[0] is None
+    assert check(json.dumps({**good, "command": "STOP"}), 100.1) == (None, "low confidence")
+    assert check(b"STOP", 100.1) == (None, "bad packet")
+    print("ok")
+
+
+if __name__ == "__main__":
+    actions = {"send": send, "receive": receive, "test": test}
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        sys.exit(__doc__)
+    try:
+        actions[sys.argv[1]]()
+    except KeyboardInterrupt:
+        pass
