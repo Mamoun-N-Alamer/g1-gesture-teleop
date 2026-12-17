@@ -22,12 +22,77 @@ RULES = {
     "LIKE": (4, 2.5, False),
     "SALUTE": (2, 0.25, True),  # streamed, so the robot holds it as long as you do
     "PEACE": (4, 2.5, False),
+    "FIST": (4, 2.5, False),
 }
-COMMANDS = (*RULES, "WAVE", "DOUBLE_PEACE")
-SOFT = ("LIKE", "SALUTE", "PEACE", "DOUBLE_PEACE")
+PEACE_TRIGGERS_CLAP = True  # set False to restore the single-hand PEACE V-pose
+COMMAND_MAP = {
+    "FIST": ("HANDS_UP", "BOTH"),
+    **({"PEACE": ("CLAP", "BOTH")} if PEACE_TRIGGERS_CLAP else {}),
+}
+EXTRA_COMMANDS = ("CLAP", "HANDS_UP", "HEART", "HUG")
+COMMANDS = (*RULES, "WAVE", "DOUBLE_PEACE", *EXTRA_COMMANDS)
+SOFT = ("LIKE", "SALUTE", "PEACE", "DOUBLE_PEACE", *EXTRA_COMMANDS)
 SIDES = ("Left", "Right")
-DOUBLE_FRAMES, DOUBLE_COOLDOWN = 3, 2.5
+COMBO_RULES = {
+    "DOUBLE_PEACE": (3, 2.5),
+    "HEART": (4, 3.0),
+    "HUG": (4, 3.5),
+}
 MAX_AGE = 0.5  # seconds; older packets are rejected
+
+# Two-hand geometry thresholds (normalized by average palm size or frame size)
+HEART_TIP_RATIO = 0.90     # max thumb-to-thumb and index-to-index gap / avg palm
+HEART_KNUCKLE_MIN = 0.65   # min middle-knuckle gap / avg palm (rejects prayer hands)
+HEART_ARCH_RATIO = 0.85    # index tips must be closer together than middle knuckles
+HEART_HEIGHT_MIN = 0.12    # index midpoint must sit above thumb midpoint
+HUG_MIN_SPAN = 0.50        # min |R.wrist_x - L.wrist_x| as fraction of frame width
+HUG_MAX_DY = 0.25          # max |R.wrist_y - L.wrist_y| as fraction of frame height
+
+
+def _dist(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def heart_metrics(left, right):
+    """Return (thumb_gap, index_gap, knuckle_gap, arch_height) / avg_palm, or None."""
+    need = ("thumb_px", "index_px", "mid_mcp_px", "palm_px")
+    if not all(k in left and k in right for k in need):
+        return None
+    palm = max(0.5 * (left["palm_px"] + right["palm_px"]), 1e-6)
+    d_thumb = _dist(left["thumb_px"], right["thumb_px"])
+    d_index = _dist(left["index_px"], right["index_px"])
+    d_knuckle = _dist(left["mid_mcp_px"], right["mid_mcp_px"])
+    index_mid_y = 0.5 * (left["index_px"][1] + right["index_px"][1])
+    thumb_mid_y = 0.5 * (left["thumb_px"][1] + right["thumb_px"][1])
+    return (
+        d_thumb / palm,
+        d_index / palm,
+        d_knuckle / palm,
+        (thumb_mid_y - index_mid_y) / palm,
+    )
+
+
+def is_heart(left, right):
+    metrics = heart_metrics(left, right)
+    if metrics is None:
+        return False
+    t_ratio, i_ratio, k_ratio, dy_ratio = metrics
+    return (
+        t_ratio <= HEART_TIP_RATIO
+        and i_ratio <= HEART_TIP_RATIO
+        and k_ratio >= HEART_KNUCKLE_MIN
+        and i_ratio < HEART_ARCH_RATIO * k_ratio
+        and dy_ratio >= HEART_HEIGHT_MIN
+    )
+
+
+def is_hug(left, right):
+    return (
+        left["label"] == "STOP"
+        and right["label"] == "STOP"
+        and abs(right["wrist_x"] - left["wrist_x"]) >= HUG_MIN_SPAN
+        and abs(right["wrist_y"] - left["wrist_y"]) <= HUG_MAX_DY
+    )
 
 
 class Gate:
@@ -62,28 +127,50 @@ class Interpreter:
     def __init__(self):
         self.gates = {side: Gate() for side in SIDES}
         self.waves = {side: WaveDetector() for side in SIDES}
-        self.both, self.both_sent, self.both_at = 0, False, float("-inf")
+        self.combos = {
+            name: {"count": 0, "sent": False, "last": float("-inf")}
+            for name in COMBO_RULES
+        }
 
     def update(self, hands, now):
-        """hands: dicts with side, label, confidence, wrist_x, wrist_y.
+        """hands: dicts with side, label, confidence, wrist_x, wrist_y (plus *_px).
 
         Returns a list of (command, hand, hand_y, confidence).
         """
         seen = {h["side"]: h for h in hands}
-        double = all(side in seen and seen[side]["label"] == "PEACE" for side in SIDES)
-        if double:
-            self.both += 1
+        left, right = seen.get("Left"), seen.get("Right")
+        both_present = left is not None and right is not None
+
+        if both_present and is_heart(left, right):
+            active_combo = "HEART"
+        elif both_present and left["label"] == "PEACE" and right["label"] == "PEACE":
+            active_combo = "DOUBLE_PEACE"
+        elif both_present and is_hug(left, right):
+            active_combo = "HUG"
         else:
-            self.both, self.both_sent = 0, False
+            active_combo = None
 
         out = []
+        for name, (frames, cooldown) in COMBO_RULES.items():
+            st = self.combos[name]
+            if name == active_combo:
+                st["count"] = min(st["count"] + 1, frames)
+                if st["count"] >= frames and not st["sent"] and now - st["last"] >= cooldown:
+                    st["sent"], st["last"] = True, now
+                    conf = 1.0 if name == "HEART" else min(left["confidence"], right["confidence"])
+                    out.append((name, "BOTH", 0.5, conf))
+            elif st["count"]:
+                st["count"] -= 1
+                if not st["count"]:
+                    st["sent"] = False
+
         for side in SIDES:
             gate, wave, hand = self.gates[side], self.waves[side], seen.get(side)
             if hand is None:
                 wave.update(None, now)
                 gate.update(None, now)
                 continue
-            if double:
+            if active_combo is not None:
                 continue
             label = hand["label"]
             # Only an open or unrecognised hand can wave.
@@ -95,13 +182,8 @@ class Interpreter:
                     label = None
             command = gate.update(label, now)
             if command:
-                out.append((command, side.upper(), hand["wrist_y"], hand["confidence"]))
-
-        if (double and self.both >= DOUBLE_FRAMES and not self.both_sent
-                and now - self.both_at >= DOUBLE_COOLDOWN):
-            self.both_sent, self.both_at = True, now
-            confidence = min(seen[side]["confidence"] for side in SIDES)
-            out.append(("DOUBLE_PEACE", "BOTH", 0.5, confidence))
+                mapped_cmd, mapped_side = COMMAND_MAP.get(command, (command, side.upper()))
+                out.append((mapped_cmd, mapped_side, hand["wrist_y"], hand["confidence"]))
 
         stops = [item for item in out if item[0] == "STOP"]
         return stops or out  # STOP wins over everything in the same frame
@@ -143,6 +225,13 @@ def send():
         for line, hand in enumerate(hands, 1):
             show(frame, f"{hand['side']}: {hand['label']} {hand['confidence']:.2f}", line)
         show(frame, f"sent: {last}", 3)
+        by_side = {h["side"]: h for h in hands}
+        if "Left" in by_side and "Right" in by_side:
+            lh, rh = by_side["Left"], by_side["Right"]
+            span = abs(rh["wrist_x"] - lh["wrist_x"])
+            m = heart_metrics(lh, rh)
+            if m is not None:
+                show(frame, f"2H span={span:.2f} | t={m[0]:.2f} i={m[1]:.2f} k={m[2]:.2f} dy={m[3]:.2f}", 4)
 
 
 def receive():
@@ -156,8 +245,9 @@ def receive():
 
 
 def test():
-    def hand(side, label, x=0.5):
-        return {"side": side, "label": label, "confidence": 0.9, "wrist_x": x, "wrist_y": 0.4}
+    def hand(side, label, x=0.5, y=0.4, **extra):
+        return {"side": side, "label": label, "confidence": 0.9,
+                "wrist_x": x, "wrist_y": y, **extra}
 
     def play(frames):
         interpreter, sent = Interpreter(), []
@@ -168,7 +258,25 @@ def test():
     assert play([[hand("Right", "POINT")]] * 30) == ["POINT"]
     flicker = ["POINT"] * 4 + ["OTHER"] + ["POINT"] * 3
     assert play([[hand("Right", label)] for label in flicker]) == ["POINT"]
+    assert play([[hand("Right", "PEACE")]] * 20) == (["CLAP"] if PEACE_TRIGGERS_CLAP else ["PEACE"])
+    assert play([[hand("Right", "FIST")]] * 20) == ["HANDS_UP"]
     assert play([[hand("Left", "PEACE"), hand("Right", "PEACE")]] * 20) == ["DOUBLE_PEACE"]
+
+    heart_l = hand("Left", "OTHER", x=0.4, y=0.5, thumb_px=(305, 320),
+                   index_px=(305, 220), mid_mcp_px=(220, 260), palm_px=100.0)
+    heart_r = hand("Right", "OTHER", x=0.6, y=0.5, thumb_px=(335, 320),
+                   index_px=(335, 220), mid_mcp_px=(420, 260), palm_px=100.0)
+    assert play([[heart_l, heart_r]] * 20) == ["HEART"]
+
+    prayer_l = hand("Left", "OTHER", x=0.48, y=0.5, thumb_px=(310, 300),
+                    index_px=(310, 180), mid_mcp_px=(305, 240), palm_px=100.0)
+    prayer_r = hand("Right", "OTHER", x=0.52, y=0.5, thumb_px=(330, 300),
+                    index_px=(330, 180), mid_mcp_px=(335, 240), palm_px=100.0)
+    assert play([[prayer_l, prayer_r]] * 20) == []
+
+    assert play([[hand("Left", "STOP", x=0.15), hand("Right", "STOP", x=0.85)]] * 20) == ["HUG"]
+    assert set(play([[hand("Left", "STOP", x=0.40), hand("Right", "STOP", x=0.60)]] * 20)) == {"STOP"}
+
     waving = [[hand("Right", "STOP", 0.5 + 0.1 * math.sin(2 * math.pi * 2 * i / 30))]
               for i in range(40)]
     assert "WAVE" in play(waving)
@@ -178,6 +286,8 @@ def test():
     good = {"command": "LIKE", "hand": "LEFT", "hand_y": 0.3,
             "confidence": 0.75, "timestamp": 100.0}
     assert check(json.dumps(good), 100.1)[0]["command"] == "LIKE"
+    for extra in EXTRA_COMMANDS:
+        assert check(json.dumps({**good, "command": extra}), 100.1)[0]["command"] == extra
     assert check(json.dumps(good), 101.0) == (None, "stale")
     assert check(json.dumps({**good, "command": "BACKFLIP"}), 100.1)[0] is None
     assert check(json.dumps({**good, "command": "STOP"}), 100.1) == (None, "low confidence")

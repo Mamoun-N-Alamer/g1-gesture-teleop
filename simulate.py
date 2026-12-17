@@ -14,10 +14,12 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
+import extra_motions
 from commands import ADDRESS, check
 
 SCENE = Path.home() / "unitree_mujoco/unitree_robots/g1/scene_29dof.xml"
 SLEW = 2.4  # rad/s, fastest a joint target may move
+EXTRA_MOTIONS = extra_motions.DURATIONS
 
 # Joint names below drop the "_joint" suffix.
 STAND = {
@@ -35,8 +37,15 @@ HIP = {"shoulder_pitch": 0.55, "shoulder_roll": -0.68, "shoulder_yaw": -0.15,
 MIRRORED = ("roll", "yaw")  # these change sign on the left arm
 
 # name: (seconds, seconds to blend in and out)
-TIMING = {"POINT": (4.6, 0.8), "WAVE": (3.4, 0.45), "LIKE": (5.0, 0.5),
-          "PEACE": (3.2, 0.6), "DOUBLE_PEACE": (3.2, 0.6), "SALUTE": (1.2, 0.35)}
+TIMING = {
+    "POINT": (4.6, 0.8),
+    "WAVE": (3.4, 0.45),
+    "LIKE": (5.0, 0.5),
+    "PEACE": (3.2, 0.6),
+    "DOUBLE_PEACE": (3.2, 0.6),
+    "SALUTE": (1.2, 0.35),
+    **{name: (dur, 0.0) for name, dur in EXTRA_MOTIONS.items()},  # self-ramped
+}
 ARM_MOTIONS = ("POINT", "WAVE")  # one arm each; the rest use the whole body
 
 
@@ -120,6 +129,20 @@ class G1:
                                for n in self.names])
         self.stand = np.array([STAND.get(n, 0.0) for n in self.names])
 
+        # Pre-solve CLAP, HANDS_UP, HEART, and HUG on a scratch MjData.
+        rig = extra_motions.load_arm_rig(m)
+        _, self.extra_poses, _ = extra_motions.solve_all_poses(m, mujoco.MjData(m), rig)
+        self.extra_left_idx = np.array(
+            [self.index[n[:-len("_joint")]] for n in extra_motions.LEFT_JOINTS]
+        )
+        self.extra_right_idx = np.array(
+            [self.index[n[:-len("_joint")]] for n in extra_motions.RIGHT_JOINTS]
+        )
+        self.extra_neutral = (
+            self.stand[self.extra_left_idx].copy(),
+            self.stand[self.extra_right_idx].copy(),
+        )
+
         def joint(name):
             return self.index[name]
 
@@ -150,7 +173,7 @@ class G1:
         if command == "STOP":  # drop everything; the slew limit eases back to standing
             self.motions.clear()
             return
-        side = "LEFT" if hand == "LEFT" else "RIGHT"
+        side = "BOTH" if command in EXTRA_MOTIONS else ("LEFT" if hand == "LEFT" else "RIGHT")
         duration, ramp = TIMING[command]
         motion = {"name": command, "side": side, "hand_y": hand_y,
                   "start": now, "end": now + duration, "ramp": ramp}
@@ -171,11 +194,21 @@ class G1:
         now = self.data.time
         target = self.stand.copy()
         for motion in self.motions.values():
-            edge = min(now - motion["start"], motion["end"] - now) / motion["ramp"]
+            name = motion["name"]
+            elapsed = now - motion["start"]
+            if name in EXTRA_MOTIONS:
+                t_clamped = min(max(0.0, elapsed), EXTRA_MOTIONS[name])
+                ql, qr = extra_motions.sample_motion(
+                    name, t_clamped, self.extra_poses, self.extra_neutral
+                )
+                target[self.extra_left_idx] = ql
+                target[self.extra_right_idx] = qr
+                continue
+            edge = min(elapsed, motion["end"] - now) / motion["ramp"]
             weight = 0.5 - 0.5 * math.cos(math.pi * min(1.0, max(0.0, edge)))
-            angles = pose(motion["name"], motion["side"], now - motion["start"], motion["hand_y"])
-            for name, angle in angles.items():
-                i = self.index[name]
+            angles = pose(name, motion["side"], elapsed, motion["hand_y"])
+            for joint_name, angle in angles.items():
+                i = self.index[joint_name]
                 target[i] += weight * (angle - self.stand[i])
         return target
 
@@ -282,18 +315,26 @@ def test():
             robot.command(command, side)
             tilt = advance(TIMING[command][0] + 1.0)
             assert tilt < 0.35, f"{command} {side} tilted {tilt:.2f} rad"
+    for command in EXTRA_MOTIONS:
+        robot.command(command, "BOTH")
+        tilt = advance(TIMING[command][0] + 1.0)
+        print(f"  {command:<12} max_tilt={tilt:.3f} rad")
+        assert tilt < 0.35, f"{command} tilted {tilt:.2f} rad"
     for side in ("left", "right"):
         advance(2.0, ("SALUTE", side.upper(), 0.35))
         assert abs(at(f"{side}_elbow") - SALUTE["elbow"]) < 0.15
         advance(2.0)
         assert abs(at(f"{side}_elbow") - STAND[f"{side}_elbow"]) < 0.15
-    for command in ("LIKE", "DOUBLE_PEACE", "PEACE"):  # STOP in the middle of a motion
+    for command in ("LIKE", "DOUBLE_PEACE", "PEACE", *EXTRA_MOTIONS):  # STOP in the middle
         robot.command(command)
         advance(1.3)
         robot.command("STOP")
         advance(2.0)
         assert np.abs(robot.data.qpos[robot.qadr] - robot.stand).max() < 0.25
-    for command in ("WAVE", "LIKE", "SALUTE", "DOUBLE_PEACE", "POINT", "PEACE"):
+    for command in (
+        "WAVE", "CLAP", "LIKE", "HANDS_UP", "SALUTE",
+        "HEART", "DOUBLE_PEACE", "HUG", "POINT", "PEACE",
+    ):
         robot.command(command)  # interrupting each other
         advance(0.7)
     advance(4.0)

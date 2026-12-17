@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Webcam hand tracking and the static gesture classifier.
 
-python gestures.py collect LIKE     (or STOP, POINT, SALUTE, PEACE, OTHER)
+python gestures.py collect FIST     (or STOP, POINT, LIKE, SALUTE, PEACE, OTHER)
 python gestures.py train
 python gestures.py run              (classifier only, sends nothing)
 python gestures.py test             (checks the feature math, no camera)
@@ -32,7 +32,8 @@ SHAPES = {
     "LIKE": "thumbs up",
     "SALUTE": "flat hand, fingers together, thumb tucked",
     "PEACE": "V sign",
-    "OTHER": "fist, relaxed, half-open, random",
+    "FIST": "closed fist",
+    "OTHER": "relaxed, half-open, random (no closed fist)",
 }
 LABELS = tuple(SHAPES)
 STAGES = (
@@ -45,7 +46,7 @@ STAGES = (
 PER_STAGE = 30
 MIN_DIFF = 0.10       # skip frames nearly identical to the last saved one
 STAGE_PAUSE = 2.0     # seconds to change pose; nothing is recorded
-MIN_PROBA = 0.8       # STOP and POINT
+MIN_PROBA = 0.8       # STOP, POINT and FIST
 SOFT_PROBA = 0.7      # LIKE, SALUTE and PEACE are harder to hold
 
 
@@ -77,7 +78,8 @@ def load_classifier():
 def camera_hands():
     """Yield (frame, hands) until q is pressed. Draw on frame to show text.
 
-    Each hand has: side ("Left"/"Right" as the user sees it), vector, wrist_x.
+    Each hand has: side ("Left"/"Right" as the user sees it), vector, wrist_x,
+    wrist_y, plus pixel-space points for two-hand geometric gestures.
     """
     if not TASK.exists():
         sys.exit(f"Missing model file {TASK.name}. Run scripts/setup.sh.")
@@ -99,17 +101,30 @@ def camera_hands():
                              data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             result = landmarker.detect_for_video(image, int(time.monotonic() * 1000))
             height, width = frame.shape[:2]
+
+            def px(p):
+                return (float(p.x * width), float(p.y * height))
+
             hands = []
             for hand, handedness in zip(result.hand_landmarks, result.handedness):
                 raw = handedness[0].category_name
                 side = "Right" if raw == "Left" else "Left"  # swapped on a mirrored image
+                wrist_px = px(hand[0])
+                mid_mcp_px = px(hand[9])
+                palm_px = float(np.hypot(mid_mcp_px[0] - wrist_px[0],
+                                         mid_mcp_px[1] - wrist_px[1]))
                 hands.append({
                     "side": side,
                     "vector": features(hand, raw, width, height),
                     "wrist_x": float(hand[0].x),
                     "wrist_y": float(hand[0].y),
+                    "wrist_px": wrist_px,
+                    "thumb_px": px(hand[4]),
+                    "index_px": px(hand[8]),
+                    "mid_mcp_px": mid_mcp_px,
+                    "palm_px": palm_px,
                 })
-                color = (255, 0, 0) if side == "Left" else (0, 0, 255)  # BGR: blue = Left, red = Right
+                color = (255, 0, 0) if side == "Left" else (0, 0, 255)  # BGR: blue=Left, red=Right
                 for p in hand:
                     cv2.circle(frame, (int(p.x * width), int(p.y * height)), 4, color, -1)
             yield frame, hands
