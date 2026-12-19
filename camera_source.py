@@ -31,6 +31,13 @@ def add_camera_arguments(parser):
     parser.add_argument("--camera-startup-timeout", type=positive_seconds, default=20.0)
 
 
+def valid_bgr_image(frame):
+    """Check 8-bit three-channel frames without importing NumPy at module load."""
+    shape = getattr(frame, "shape", ())
+    return (len(shape) == 3 and shape[2] == 3 and all(n > 0 for n in shape)
+            and str(getattr(frame, "dtype", "")) == "uint8")
+
+
 class FrameGuard:
     def __init__(self, timeout, clock=time.monotonic):
         self.timeout = positive_seconds(timeout)
@@ -39,15 +46,14 @@ class FrameGuard:
         self.digest = None
 
     def accept(self, frame):
-        shape = getattr(frame, "shape", ())
-        if len(shape) == 3 and shape[2] == 3 and all(n > 0 for n in shape):
+        if valid_bgr_image(frame):
             digest = hashlib.blake2b(frame.tobytes(), digest_size=16).digest()
             if digest != self.digest:
                 self.digest = digest
                 self.last_new = self.clock()
                 return True
         if self.clock() - self.last_new >= self.timeout:
-            raise RuntimeError("No new camera image (missing or identical frames). "
+            raise RuntimeError("No new camera image (missing, invalid or identical frames). "
                                "Check camera service and reconnect.")
         return False
 
@@ -150,7 +156,7 @@ class PipeCameraSource:
         if args.port is not None:
             cmd += ["--port", str(args.port)]
         env = os.environ.copy()
-        lib_root = Path.home() / ".local/libjpeg-turbo"
+        lib_root = Path(env.get("G1_TURBOJPEG_ROOT", str(Path.home() / ".local/libjpeg-turbo"))).expanduser()
         native = [str(lib_root / name) for name in ("lib64", "lib")
                   if (lib_root / name).is_dir()]
         if native:

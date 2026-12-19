@@ -3,11 +3,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 import time
 import unittest
 from types import SimpleNamespace
 
-from camera_source import FrameGuard, HEADER, MAGIC, read_image_bytes
+from camera_source import FrameGuard, HEADER, MAGIC, PipeCameraSource, read_image_bytes
 from protocol import check, check_audit, audit_packet
 from safety_supervisor import Supervisor
 
@@ -91,6 +94,25 @@ class SupervisorTests(unittest.TestCase):
         self.s.handle(packet(3), .3)
         self.assertTrue(self.s.arm(.31))
 
+    def test_foreign_session_stop_is_deliberately_fail_safe(self):
+        self.arm()
+        result = self.s.handle(packet(1, ("STOP", "RIGHT", .5, .9), OTHER_SESSION), .1)
+        self.assertEqual(result[0], "stopped")
+        self.assertEqual(self.s.state, "STOPPED")
+        self.assertFalse(self.s.arm(.11))
+
+    def test_out_of_order_stop_is_deliberately_fail_safe(self):
+        self.arm()
+        self.s.handle(packet(5), .1)
+        result = self.s.handle(packet(2, ("STOP", "RIGHT", .5, .9)), .2)
+        self.assertEqual(result[0], "stopped")
+        self.assertEqual(self.s.state, "STOPPED")
+        self.assertFalse(self.s.arm(.21))
+
+    def test_expired_stop_is_rejected_by_wire_parser(self):
+        data = audit_packet(SESSION, 1, WHEN - 1, ("STOP", "RIGHT", .5, .9))
+        self.assertEqual(check_audit(data, WHEN), (None, "stale"))
+
     def test_watchdog_and_no_automatic_rearm(self):
         self.arm()
         self.assertTrue(self.s.tick(.75))
@@ -128,7 +150,7 @@ class CameraTests(unittest.TestCase):
     def test_duplicate_frame_timeout(self):
         clock = [0.0]
         guard = FrameGuard(1.0, lambda: clock[0])
-        frame = SimpleNamespace(shape=(1, 1, 3), tobytes=lambda: b"abc")
+        frame = SimpleNamespace(shape=(1, 1, 3), dtype="uint8", tobytes=lambda: b"abc")
         self.assertTrue(guard.accept(frame))
         clock[0] = .5
         self.assertFalse(guard.accept(frame))
@@ -139,11 +161,37 @@ class CameraTests(unittest.TestCase):
     def test_new_image_refreshes(self):
         clock = [0.]
         guard = FrameGuard(1., lambda: clock[0])
-        self.assertTrue(guard.accept(SimpleNamespace(shape=(1, 1, 3), tobytes=lambda: b"abc")))
+        self.assertTrue(guard.accept(SimpleNamespace(shape=(1, 1, 3), dtype="uint8", tobytes=lambda: b"abc")))
         clock[0] = .5
-        self.assertTrue(guard.accept(SimpleNamespace(shape=(1, 1, 3), tobytes=lambda: b"def")))
+        self.assertTrue(guard.accept(SimpleNamespace(shape=(1, 1, 3), dtype="uint8", tobytes=lambda: b"def")))
         clock[0] = 1.
         self.assertFalse(guard.accept(None))
+
+    def test_invalid_dtype_does_not_refresh_frame_guard(self):
+        clock = [0.]
+        guard = FrameGuard(1., lambda: clock[0])
+        good = SimpleNamespace(shape=(1, 1, 3), dtype="uint8", tobytes=lambda: b"abc")
+        self.assertTrue(guard.accept(good))
+        bad = SimpleNamespace(shape=(1, 1, 3), dtype="float32", tobytes=lambda: b"def")
+        clock[0] = .5
+        self.assertFalse(guard.accept(bad))
+        clock[0] = 1.
+        with self.assertRaises(RuntimeError):
+            guard.accept(bad)
+
+    def test_camera_library_root_override(self):
+        with tempfile.TemporaryDirectory() as root:
+            lib = Path(root) / "lib"
+            lib.mkdir()
+            args = SimpleNamespace(camera_python=sys.executable, host="robot",
+                                   api="auto", camera_timeout=2., port=None,
+                                   camera_startup_timeout=20.)
+            with patch.dict(os.environ, {"G1_TURBOJPEG_ROOT": root,
+                                         "LD_LIBRARY_PATH": "/existing"}):
+                with patch("camera_source.subprocess.Popen") as popen:
+                    PipeCameraSource(args)
+                    env = popen.call_args.kwargs["env"]
+                    self.assertEqual(env["LD_LIBRARY_PATH"], f"{lib}:/existing")
 
     def test_pipe_frame(self):
         r, w = os.pipe()

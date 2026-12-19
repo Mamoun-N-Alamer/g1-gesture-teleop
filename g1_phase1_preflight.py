@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only G1 commissioning and dry-run gesture audit.
 
-Copy to the root of g1-gesture-teleop (reviewed at bdb33a9).
+Run from the root of g1-gesture-teleop.
 No code path calls ExecuteAction or publishes motor commands.
 """
 import argparse

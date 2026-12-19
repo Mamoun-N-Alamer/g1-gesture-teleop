@@ -13,6 +13,8 @@ class WaveDetector:
         """Return True once when a wave is completed. None clears the history."""
         if wrist_x is None:
             self.samples.clear()
+            self.moving_until = float("-inf")
+            # Keep the last emitted wave's cooldown, but discard lost tracking.
             return False
         self.samples.append((now, wrist_x))
         while now - self.samples[0][0] > self.window:

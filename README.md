@@ -6,11 +6,7 @@ Control a simulated 29-DoF Unitree G1 in MuJoCo with one or two hands in front o
 
 ## Gestures
 
-| You show | Command | The G1 (simulation) | `g1_real_bridge.py` | Non-actuating audit receiver: operator commands, diagnostic candidate action IDs, latched stop and watchdog. |
-| `protocol.py` | Separates simulation packets from versioned audit packets with heartbeat, session and sequence. |
-| `safety_supervisor.py` | Tests state transitions and rejects unauthorized or unsupported candidate actions. Not a safety controller. |
-| `camera_source.py`, `g1_camera_worker.py` | Select webcam or G1 head camera; the worker isolates TeleImager dependencies in a separate interpreter. |
-| `g1_phase1_preflight.py`, `g1_camera_preview.py` | Local SDK checks, read-only action list query, camera dependency check and video preview. |
+| You show | Command | The G1 (simulation) | Audit receiver (no motion) |
 | --- | --- | --- | --- |
 | Open palm, fingers spread, held still | `STOP` | Drops the current motion and eases back to standing | Latches STOP (no RPC) |
 | Index finger | `POINT` | Raises that arm forward, then lowers it | Candidate `23` (right only; rejects left) |
@@ -25,7 +21,7 @@ Control a simulated 29-DoF Unitree G1 in MuJoCo with one or two hands in front o
 
 \*Set `PEACE_TRIGGERS_CLAP = False` in `commands.py` to restore the original single-hand `PEACE` pose (arm raised, other hand on hip).
 
-When both hands are visible, `commands.py` checks combos in order: `HEART`, `DOUBLE_PEACE`, `HUG`, before single-hand rules. `STOP` always wins in the same frame.
+When both hands are visible, `commands.py` checks combos in order: `HEART`, `DOUBLE_PEACE`, `HUG`, before single-hand rules. Active combos clear single-hand tracking history while preserving cooldowns. If a STOP command is emitted, it wins over other commands in the same frame; a combo or wave can suppress recognition of a STOP gesture.
 
 ## Setup
 
@@ -100,7 +96,12 @@ G1 camera: isolated camera worker -> local pipe -> perception environment
 | `commands.py` | Debounces single-hand gestures, adds geometric two-hand rules (`HEART`, `HUG`) and `DOUBLE_PEACE`, maps `PEACE`→`CLAP` and `FIST`→`HANDS_UP`, and emits UDP packets. `protocol.py` handles validation independently. |
 | `extra_motions.py` | Pre-solves `CLAP`, `HANDS_UP`, `HEART` and `HUG` arm poses with damped least-squares IK and provides smooth trajectories. |
 | `simulate.py` | 500 Hz physics. Gravity compensation on the upper body, ankle and hip feedback for balance, joint targets limited to 2.4 rad/s and clamped torques. |
-| `g1_real_bridge.py` | Maps validated UDP commands to `G1ArmActionClient` RPC IDs (`99`, `15`, `17`, `19`, `20`, `23`, `26`) with cooldown and `STOP` preemption. Defaults to `--dry-run`; `LIKE` and `SALUTE` are stubbed for `rt/arm_sdk`. |
+| `g1_real_bridge.py` | Local non-actuating audit receiver: operator commands, candidate action IDs, latched STOP and watchdog. `--live` is disabled. |
+| `protocol.py` | Validates and separates legacy simulation packets from versioned audit packets with heartbeat, session and sequence. |
+| `safety_supervisor.py` | Audit state transitions, candidate mapping and cooldown. Not a physical safety controller. |
+| `camera_source.py`, `g1_camera_worker.py` | Select webcam or G1 head camera and isolate TeleImager in a separate interpreter. |
+| `g1_phase1_preflight.py`, `g1_camera_preview.py` | Local SDK audit, read-only action list query, camera dependency check and video preview. |
+| `test_deployment.py` | Offline protocol, supervisor and camera regression tests. |
 
 The classifier's validation score holds out whole recordings, but it only describes the people and lighting you recorded.
 
@@ -146,7 +147,7 @@ Try the dry-run with the laptop camera first. In two separate terminals:
 .venv/bin/python commands.py audit --camera webcam
 ```
 
-In terminal 1, wait for a heartbeat before typing `arm`. Candidate actions are printed only. Type `stop` to latch STOP; `reset` clears the latch but does not arm. Wait for a fresh heartbeat and explicitly type `arm` again. Close the sender while armed and verify the receiver reports FAULT. Never confuse this test with an emergency stop. `quit` closes the receiver.
+In terminal 1, keep your hands out of view and wait for `Camera heartbeat received` before typing `arm`. Type `status` to check the state and heartbeat. Candidate actions are printed only. Type `stop` to latch STOP; `reset` clears the latch but does not arm. Heartbeats are ignored while latched, so a missing/stale heartbeat in STOPPED or FAULT is expected. Remove hands, reset, wait for a fresh heartbeat and explicitly type `arm` again. Close the sender while armed and verify the receiver reports FAULT. Never confuse this test with an emergency stop. `quit` closes the receiver.
 
 At the lab, ask the responsible operator to identify the G1 model, firmware, approved network configuration and safe operating state before connecting the laptop. Confirm the camera host and Ethernet interface; do not assume the example IP is correct.
 
@@ -174,7 +175,7 @@ Then, in two separate terminals:
 .venv/bin/python commands.py audit --camera g1 --host 192.168.123.164
 ```
 
-If TeleImager requires its direct API, add `--api direct --port CONFIRMED_COLOR_PORT` to the camera, recognition or sender command. The recognition/sender default to `~/g1-camera-env/bin/python` for their camera worker; override with `--camera-python PATH` if needed. Ensure the native JPEG library is accessible in a new terminal. The worker also looks in `~/.local/libjpeg-turbo/lib64` and `~/.local/libjpeg-turbo/lib`.
+If TeleImager requires its direct API, add `--api direct --port CONFIRMED_COLOR_PORT` to the camera, recognition or sender command. The recognition/sender default to `~/g1-camera-env/bin/python` for their camera worker; override with `--camera-python PATH` if needed. Ensure the native JPEG library is accessible in a new terminal. The worker also looks in `~/.local/libjpeg-turbo/lib64` and `~/.local/libjpeg-turbo/lib`. Set `G1_TURBOJPEG_ROOT=/path/to/install` in the sender environment to override that install root; the existing `LD_LIBRARY_PATH` is preserved. Both webcam and G1 sources require three-channel uint8 BGR frames.
 
 Do not install the original perception dependencies in the camera environment or change the robot's onboard software for this initial read-only stage.
 
@@ -184,6 +185,6 @@ Do not install the original perception dependencies in the camera environment or
 - Software STOP and heartbeat timeout latch the audit receiver, not an emergency stop or a physical release/hold command. A hardware operator must know the approved stop procedure.
 - A heartbeat is generated only after a distinct image is processed; repeated identical images can time out, including a static scene. Content equality cannot prove when a robot camera captured an image. The default 0.75-second watchdog and 1.5-second cooldown are diagnostic defaults, not validated robot safety limits.
 - A moving palm can be classified as WAVE and two palms may be classified as HUG; gesture STOP does not replace an independent operator stop. The original classifier and gesture rules still require subject- and camera-specific testing.
-- UDP is unauthenticated and loopback-only. It is not a safety-rated communication channel.
+- UDP is unauthenticated and loopback-only. It is not a safety-rated communication channel. The audit receiver intentionally accepts a well-formed, timestamp-valid STOP before session and sequence checks, including a fresh duplicate or another local session. This can cause a nuisance STOP latch but can never authorize motion. Malformed/expired packets are rejected by the protocol. Other commands and heartbeats must pass session and sequence checks.
 - The simulator has exact centre-of-mass information and simulation-specific control. Keep balance with Unitree's supported controller, not the simulation implementation.
 - Physical deployment requires confirmed model/firmware, action availability, supported control ownership, operator-approved motion/stop behavior, supervised test conditions and an independently validated safety procedure.

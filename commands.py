@@ -101,6 +101,10 @@ class Gate:
         self.label, self.count, self.sent = None, 0, False
         self.last = dict.fromkeys(RULES, float("-inf"))
 
+    def reset_tracking(self):
+        """Discard partial gesture evidence, without resetting action cooldowns."""
+        self.label, self.count, self.sent = None, 0, False
+
     def update(self, label, now):
         """Return the command to send for this frame, or None."""
         if label in (None, "OTHER") and self.count:
@@ -170,15 +174,20 @@ class Interpreter:
                 gate.update(None, now)
                 continue
             if active_combo is not None:
+                gate.reset_tracking()
+                wave.update(None, now)
                 continue
             label = hand["label"]
             # Only an open or unrecognised hand can wave.
             if label in ("STOP", "OTHER"):
                 if wave.update(hand["wrist_x"], now):
+                    gate.reset_tracking()
                     out.append(("WAVE", side.upper(), hand["wrist_y"], 1.0))
                     continue
                 if label == "STOP" and wave.is_moving(now):
                     label = None
+            else:
+                wave.update(None, now)
             command = gate.update(label, now)
             if command:
                 mapped_cmd, mapped_side = COMMAND_MAP.get(command, (command, side.upper()))
@@ -232,13 +241,13 @@ def send(camera_args=None, audit=False):
 
 
 def receive():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(ADDRESS)
-    print("Listening on", ADDRESS, "(Ctrl+C to quit)")
-    while True:
-        message, reason = check(sock.recv(1024), time.time())
-        text = f"{message['command']} {message['hand']}" if message else f"rejected: {reason}"
-        print(time.strftime("%H:%M:%S"), text, flush=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(ADDRESS)
+        print("Listening on", ADDRESS, "(Ctrl+C to quit)")
+        while True:
+            message, reason = check(sock.recv(1024), time.time())
+            text = f"{message['command']} {message['hand']}" if message else f"rejected: {reason}"
+            print(time.strftime("%H:%M:%S"), text, flush=True)
 
 
 def test():
@@ -258,6 +267,19 @@ def test():
     assert play([[hand("Right", "PEACE")]] * 20) == (["CLAP"] if PEACE_TRIGGERS_CLAP else ["PEACE"])
     assert play([[hand("Right", "FIST")]] * 20) == ["HANDS_UP"]
     assert play([[hand("Left", "PEACE"), hand("Right", "PEACE")]] * 20) == ["DOUBLE_PEACE"]
+    # A two-hand combo must invalidate earlier partial POINT evidence.
+    before_combo = [[hand("Right", "POINT")]] * 4
+    combo = [[hand("Left", "PEACE"), hand("Right", "PEACE")]] * 3
+    assert play(before_combo + combo + [[hand("Right", "POINT")]] * 4) == ["DOUBLE_PEACE"]
+    assert play(before_combo + combo + [[hand("Right", "POINT")]] * 5) == ["DOUBLE_PEACE", "POINT"]
+
+    # Losing tracking clears the moving window as well as the samples.
+    detector = WaveDetector()
+    for i, x in enumerate([.1, .115, .13, .145, .16]):
+        detector.update(x, i * .02)
+    assert detector.is_moving(.09)
+    detector.update(None, .1)
+    assert not detector.is_moving(.11)
 
     heart_l = hand("Left", "OTHER", x=0.4, y=0.5, thumb_px=(305, 320),
                    index_px=(305, 220), mid_mcp_px=(220, 260), palm_px=100.0)

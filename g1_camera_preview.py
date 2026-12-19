@@ -18,7 +18,7 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
-from camera_source import FrameGuard
+from camera_source import FrameGuard, valid_bgr_image
 
 WINDOW = "G1 head camera (Q / Esc to quit)"
 
@@ -81,12 +81,9 @@ def open_camera(kind, factory, host, port=None, topic="head_camera"):
 
 
 def image_data(sample):
-    """Accept only nonempty three-channel BGR images."""
+    """Accept only nonempty uint8 three-channel BGR images."""
     frame = getattr(sample, "bgr", None)
-    shape = getattr(frame, "shape", ())
-    if len(shape) != 3 or shape[2] != 3 or not all(n > 0 for n in shape):
-        return None
-    return frame
+    return frame if valid_bgr_image(frame) else None
 
 
 def preview(args, cv2, kind, factory):
@@ -165,16 +162,17 @@ class Tests(unittest.TestCase):
                                         color_port=55555, request_bgr=True)
 
     def test_frame_validation(self):
-        good = SimpleNamespace(shape=(480, 640, 3))
+        good = SimpleNamespace(shape=(480, 640, 3), dtype="uint8")
         self.assertIs(image_data(SimpleNamespace(bgr=good)), good)
         for sample in (None, SimpleNamespace(bgr=None),
                        SimpleNamespace(bgr=SimpleNamespace(shape=(0, 640, 3))),
-                       SimpleNamespace(bgr=SimpleNamespace(shape=(480, 640)))):
+                       SimpleNamespace(bgr=SimpleNamespace(shape=(480, 640), dtype="uint8")),
+                       SimpleNamespace(bgr=SimpleNamespace(shape=(480, 640, 3), dtype="float32"))):
             self.assertIsNone(image_data(sample))
 
     def test_preview_exits_and_closes(self):
         client = Mock()
-        client.get_frame.return_value = SimpleNamespace(bgr=SimpleNamespace(shape=(480, 640, 3), tobytes=lambda: b"frame"))
+        client.get_frame.return_value = SimpleNamespace(bgr=SimpleNamespace(shape=(480, 640, 3), dtype="uint8", tobytes=lambda: b"frame"))
         cv2 = Mock()
         cv2.waitKey.return_value = ord("q")
         args = SimpleNamespace(host="robot", port=55555, timeout=2)

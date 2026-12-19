@@ -68,6 +68,10 @@ class Supervisor:
 
     def handle(self, msg, now):
         self.tick(now)
+        # The wire parser must already have validated the type, confidence, and
+        # timestamp. A valid STOP is deliberately fail-safe: accept it even
+        # before session/sequence checks. A local sender could latch STOP but
+        # cannot arm or authorize an action. Never use this as a hardware E-stop.
         if msg["kind"] == "gesture" and msg["command"] == "STOP":
             self.stop("gesture STOP request (not an emergency stop)")
             return "stopped", None, None
