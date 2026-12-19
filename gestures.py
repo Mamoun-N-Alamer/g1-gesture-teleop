@@ -6,6 +6,7 @@ python gestures.py train
 python gestures.py run              (classifier only, sends nothing)
 python gestures.py test             (checks the feature math, no camera)
 """
+import argparse
 import sys
 import time
 from pathlib import Path
@@ -24,7 +25,6 @@ HERE = Path(__file__).parent
 TASK = HERE / "hand_landmarker.task"
 DATA = HERE / "data"
 CLASSIFIER = HERE / "static_gestures.joblib"
-CAMERA = 0
 
 SHAPES = {
     "STOP": "open palm, fingers spread",
@@ -46,8 +46,8 @@ STAGES = (
 PER_STAGE = 30
 MIN_DIFF = 0.10       # skip frames nearly identical to the last saved one
 STAGE_PAUSE = 2.0     # seconds to change pose; nothing is recorded
-MIN_PROBA = 0.8       # STOP, POINT and FIST
-SOFT_PROBA = 0.7      # LIKE, SALUTE and PEACE are harder to hold
+from protocol import MIN_PROBA, SOFT_PROBA
+from camera_source import add_camera_arguments, open_source
 
 
 def features(hand, side, width, height):
@@ -75,7 +75,7 @@ def load_classifier():
     return joblib.load(CLASSIFIER)
 
 
-def camera_hands():
+def camera_hands(camera_args=None):
     """Yield (frame, hands) until q is pressed. Draw on frame to show text.
 
     Each hand has: side ("Left"/"Right" as the user sees it), vector, wrist_x,
@@ -83,56 +83,58 @@ def camera_hands():
     """
     if not TASK.exists():
         sys.exit(f"Missing model file {TASK.name}. Run scripts/setup.sh.")
-    cap = cv2.VideoCapture(CAMERA)
-    if not cap.isOpened():
-        sys.exit(f"Cannot open camera {CAMERA}")
     options = vision.HandLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=str(TASK)),
         running_mode=vision.RunningMode.VIDEO,
         num_hands=2,
     )
-    with vision.HandLandmarker.create_from_options(options) as landmarker:
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                sys.exit("Camera returned no frame")
-            frame = cv2.flip(frame, 1)  # mirrored, selfie-style view
-            image = mp.Image(image_format=mp.ImageFormat.SRGB,
-                             data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            result = landmarker.detect_for_video(image, int(time.monotonic() * 1000))
-            height, width = frame.shape[:2]
+    source = open_source(camera_args)
+    stamp = -1
+    try:
+        with vision.HandLandmarker.create_from_options(options) as landmarker:
+            while True:
+                frame = source.read()
+                frame = cv2.flip(frame, 1)  # mirrored, selfie-style view
+                image = mp.Image(image_format=mp.ImageFormat.SRGB,
+                                 data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                stamp = max(stamp + 1, int(time.monotonic() * 1000))
+                result = landmarker.detect_for_video(image, stamp)
+                height, width = frame.shape[:2]
 
-            def px(p):
-                return (float(p.x * width), float(p.y * height))
+                def px(p):
+                    return (float(p.x * width), float(p.y * height))
 
-            hands = []
-            for hand, handedness in zip(result.hand_landmarks, result.handedness):
-                raw = handedness[0].category_name
-                side = "Right" if raw == "Left" else "Left"  # swapped on a mirrored image
-                wrist_px = px(hand[0])
-                mid_mcp_px = px(hand[9])
-                palm_px = float(np.hypot(mid_mcp_px[0] - wrist_px[0],
-                                         mid_mcp_px[1] - wrist_px[1]))
-                hands.append({
-                    "side": side,
-                    "vector": features(hand, raw, width, height),
-                    "wrist_x": float(hand[0].x),
-                    "wrist_y": float(hand[0].y),
-                    "wrist_px": wrist_px,
-                    "thumb_px": px(hand[4]),
-                    "index_px": px(hand[8]),
-                    "mid_mcp_px": mid_mcp_px,
-                    "palm_px": palm_px,
-                })
-                color = (255, 0, 0) if side == "Left" else (0, 0, 255)  # BGR: blue=Left, red=Right
-                for p in hand:
-                    cv2.circle(frame, (int(p.x * width), int(p.y * height)), 4, color, -1)
-            yield frame, hands
-            cv2.imshow("gestures (q quits)", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
-    cap.release()
-    cv2.destroyAllWindows()
+                hands = []
+                for hand, handedness in zip(result.hand_landmarks, result.handedness):
+                    raw = handedness[0].category_name
+                    side = "Right" if raw == "Left" else "Left"  # swapped on a mirrored image
+                    wrist_px = px(hand[0])
+                    mid_mcp_px = px(hand[9])
+                    palm_px = float(np.hypot(mid_mcp_px[0] - wrist_px[0],
+                                             mid_mcp_px[1] - wrist_px[1]))
+                    hands.append({
+                        "side": side,
+                        "vector": features(hand, raw, width, height),
+                        "wrist_x": float(hand[0].x),
+                        "wrist_y": float(hand[0].y),
+                        "wrist_px": wrist_px,
+                        "thumb_px": px(hand[4]),
+                        "index_px": px(hand[8]),
+                        "mid_mcp_px": mid_mcp_px,
+                        "palm_px": palm_px,
+                    })
+                    color = (255, 0, 0) if side == "Left" else (0, 0, 255)  # BGR: blue=Left, red=Right
+                    for p in hand:
+                        cv2.circle(frame, (int(p.x * width), int(p.y * height)), 4, color, -1)
+                yield frame, hands
+                cv2.imshow("gestures (q quits)", frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+    finally:
+        try:
+            source.close()
+        finally:
+            cv2.destroyAllWindows()
 
 
 def show(frame, text, line=1):
@@ -188,9 +190,9 @@ def train():
     print("Saved", CLASSIFIER)
 
 
-def run():
+def run(camera_args=None):
     model = load_classifier()
-    for frame, hands in camera_hands():
+    for frame, hands in camera_hands(camera_args):
         for line, hand in enumerate(hands, 1):
             label, confidence = classify(model, hand["vector"])
             show(frame, f"{hand['side']}: {label} {confidence:.2f}", line)
@@ -208,10 +210,23 @@ def test():
 
 
 if __name__ == "__main__":
-    command, args = (sys.argv[1:2] or [""])[0], sys.argv[2:]
-    if command == "collect" and len(args) == 1:
-        collect(args[0].upper())
-    elif command in ("train", "run", "test") and not args:
-        {"train": train, "run": run, "test": test}[command]()
-    else:
-        sys.exit(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("train")
+    sub.add_parser("test")
+    collect_parser = sub.add_parser("collect")
+    collect_parser.add_argument("label", type=str.upper, choices=LABELS)
+    run_parser = sub.add_parser("run", help="Show classifications; no UDP or motion")
+    add_camera_arguments(run_parser)
+    args = parser.parse_args()
+    try:
+        if args.command == "collect":
+            collect(args.label)
+        elif args.command == "run":
+            run(args)
+        else:
+            {"train": train, "test": test}[args.command]()
+    except KeyboardInterrupt:
+        pass
+    except RuntimeError as error:
+        sys.exit(f"Camera/recognition error: {error}")

@@ -1,22 +1,26 @@
 # G1 Gesture Teleoperation
 
-Control a simulated 29-DoF Unitree G1 in MuJoCo with one or two hands in front of a webcam, with a dry-run UDP bridge targeting Unitree's `G1ArmActionClient`.
+Control a simulated 29-DoF Unitree G1 in MuJoCo with one or two hands in front of a webcam, with a separate, non-actuating UDP commissioning receiver for investigating Unitree arm actions.
 
-> **Simulation / dry-run only.** Do not run this code against a real robot without completing the checks in *Before any work on a real G1*.
+> **Simulation / read-only commissioning only.** The hardware receiver never sends motor commands. Live motion is deliberately disabled; the physical robot model, firmware, action list and safety procedures still need verification.
 
 ## Gestures
 
-| You show | Command | The G1 (simulation) | `g1_real_bridge.py` |
+| You show | Command | The G1 (simulation) | `g1_real_bridge.py` | Non-actuating audit receiver: operator commands, diagnostic candidate action IDs, latched stop and watchdog. |
+| `protocol.py` | Separates simulation packets from versioned audit packets with heartbeat, session and sequence. |
+| `safety_supervisor.py` | Tests state transitions and rejects unauthorized or unsupported candidate actions. Not a safety controller. |
+| `camera_source.py`, `g1_camera_worker.py` | Select webcam or G1 head camera; the worker isolates TeleImager dependencies in a separate interpreter. |
+| `g1_phase1_preflight.py`, `g1_camera_preview.py` | Local SDK checks, read-only action list query, camera dependency check and video preview. |
 | --- | --- | --- | --- |
-| Open palm, fingers spread, held still | `STOP` | Drops the current motion and eases back to standing | RPC `99` (`release arm`, bypasses cooldown) |
-| Index finger | `POINT` | Raises that arm forward, then lowers it | RPC `23` (`right hand up` — right arm only) |
-| Side-to-side wave | `WAVE` | Waves with that arm | RPC `26` (`high wave`) |
-| Thumbs-up | `LIKE` | Dances for 5 s | `rt/arm_sdk` stub (not wired) |
-| Flat hand, fingers together, at your brow | `SALUTE` | Salutes for as long as you do | `rt/arm_sdk` stub (not wired) |
-| V sign (`PEACE`)\* | `CLAP` | Claps both hands in front of the chest | RPC `17` (`clap`) |
-| Closed fist (`FIST`) | `HANDS_UP` | Raises both arms overhead | RPC `15` (`hands up`) |
-| Two hands forming a heart | `HEART` | Brings both hands into a heart pose (geometric rule) | RPC `20` (`heart`) |
-| Two open palms held wide apart | `HUG` | Opens and wraps both arms (geometric rule) | RPC `19` (`hug`) |
+| Open palm, fingers spread, held still | `STOP` | Drops the current motion and eases back to standing | Latches STOP (no RPC) |
+| Index finger | `POINT` | Raises that arm forward, then lowers it | Candidate `23` (right only; rejects left) |
+| Side-to-side wave | `WAVE` | Waves with that arm | Candidate `26` (right only; rejects left) |
+| Thumbs-up | `LIKE` | Dances for 5 s | Unsupported |
+| Flat hand, fingers together, at your brow | `SALUTE` | Salutes for as long as you do | Unsupported |
+| V sign (`PEACE`)\* | `CLAP` | Claps both hands in front of the chest | Candidate `17` (`clap`) |
+| Closed fist (`FIST`) | `HANDS_UP` | Raises both arms overhead | Candidate `15` (`hands up`) |
+| Two hands forming a heart | `HEART` | Brings both hands into a heart pose (geometric rule) | Candidate `20` (`heart`) |
+| Two open palms held wide apart | `HUG` | Opens and wraps both arms (geometric rule) | Candidate `19` (`hug`) |
 | V sign with both hands | `DOUBLE_PEACE` | Raises both arms | Skipped (unmapped) |
 
 \*Set `PEACE_TRIGGERS_CLAP = False` in `commands.py` to restore the original single-hand `PEACE` pose (arm raised, other hand on hip).
@@ -29,7 +33,7 @@ Ubuntu 22.04, Python 3.10, a webcam, and:
 
 ```bash
 sudo apt install -y git curl python3-venv
-git clone [https://github.com/Mamoun-N-Alamer/g1-gesture-teleop.git](https://github.com/Mamoun-N-Alamer/g1-gesture-teleop.git)
+git clone https://github.com/Mamoun-N-Alamer/g1-gesture-teleop.git
 cd g1-gesture-teleop
 bash scripts/setup.sh
 ```
@@ -76,7 +80,7 @@ Other modes (only one receiver can bind UDP port `5005` at a time):
 ```bash
 python commands.py receive       # print validated UDP commands without moving the robot
 python extra_motions.py view ALL # preview CLAP, HANDS_UP, HEART and HUG standalone
-python g1_real_bridge.py         # dry-run hardware bridge (close simulate.py first)
+python g1_real_bridge.py         # audit receiver (close simulate.py first)
 ```
 
 When both hands are in view, `commands.py send` prints live `span`, `t`, `i`, `k` and `dy` values on line 4 to help tune the `HEART` and `HUG` thresholds at the top of `commands.py`.
@@ -84,15 +88,16 @@ When both hands are in view, `commands.py send` prints live `span`, `t`, `i`, `k
 ## How it works
 
 ```text
-webcam -> gestures.py -> commands.py --UDP 127.0.0.1:5005--> simulate.py (+ extra_motions.py)
-                                                         └-> g1_real_bridge.py (dry-run default)
+webcam or G1 camera -> gestures.py -> commands.py send  -> simulate.py (legacy UDP)
+                                └-> commands.py audit -> g1_real_bridge.py (audit UDP)
+G1 camera: isolated camera worker -> local pipe -> perception environment
 ```
 
 | File | Job |
 | --- | --- |
 | `gestures.py` | MediaPipe finds 21 points per hand. They become 63 numbers that ignore position, size and left or right. A random forest labels them (`STOP`, `POINT`, `LIKE`, `SALUTE`, `PEACE`, `FIST`, `OTHER`). |
 | `wave_detector.py` | Detects waving from the wrist's sideways movement. |
-| `commands.py` | Debounces single-hand gestures, adds geometric two-hand rules (`HEART`, `HUG`) and `DOUBLE_PEACE`, maps `PEACE`→`CLAP` and `FIST`→`HANDS_UP`, and validates UDP packets. |
+| `commands.py` | Debounces single-hand gestures, adds geometric two-hand rules (`HEART`, `HUG`) and `DOUBLE_PEACE`, maps `PEACE`→`CLAP` and `FIST`→`HANDS_UP`, and emits UDP packets. `protocol.py` handles validation independently. |
 | `extra_motions.py` | Pre-solves `CLAP`, `HANDS_UP`, `HEART` and `HUG` arm poses with damped least-squares IK and provides smooth trajectories. |
 | `simulate.py` | 500 Hz physics. Gravity compensation on the upper body, ankle and hip feedback for balance, joint targets limited to 2.4 rad/s and clamped torques. |
 | `g1_real_bridge.py` | Maps validated UDP commands to `G1ArmActionClient` RPC IDs (`99`, `15`, `17`, `19`, `20`, `23`, `26`) with cooldown and `STOP` preemption. Defaults to `--dry-run`; `LIKE` and `SALUTE` are stubbed for `rt/arm_sdk`. |
@@ -106,24 +111,79 @@ python gestures.py test        # feature math
 python commands.py test        # filtering, two-hand rules and packet checks
 python extra_motions.py test   # IK pose checks for CLAP, HANDS_UP, HEART and HUG
 python simulate.py test        # every motion, headless, without falling
-python g1_real_bridge.py --test # RPC mapping, cooldown and STOP preemption
+python g1_real_bridge.py --test # protocol, supervisor, camera framing/timeout tests
+python g1_phase1_preflight.py --test
+python g1_camera_preview.py --test
 ```
 
 They do not test the camera, how well your classifier recognises you, or physical robot hardware.
 
-## Limitations
+## Read-only physical commissioning
 
-- `STOP` is **not** an emergency stop. It depends on the camera and classifier, and it moves the robot.
-- A hand that is moving sideways does not trigger `STOP`, so hold your palm still.
-- The simulator's balance reads the exact centre of mass, which a real robot does not provide.
-- UDP is unauthenticated and set to `127.0.0.1`, so both programs run on one computer.
-- There is no heartbeat: the robot side cannot tell silence from a crashed sender.
-- `g1_real_bridge.py --live` is untested against physical hardware: `POINT LEFT` maps to the right-arm-only `right hand up` action (`23`), `DOUBLE_PEACE` is skipped, and `LIKE`/`SALUTE` (`rt/arm_sdk`) are stubbed.
+Keep the three existing Python environments separate:
 
-## Before any work on a real G1
+- `.venv`: original perception, classifier and simulation.
+- `~/g1-camera-env`: TeleImager, OpenCV and the working native TurboJPEG installation.
+- `~/g1-sdk-env`: Unitree SDK2 Python and Cyclone DDS.
 
-- Leave balance to Unitree's own controller.
-- Verify `g1_real_bridge.py`'s `unitree_sdk2py` import path, `ExecuteAction` signature, action IDs (`99`, `15`, `17`, `19`, `20`, `23`, `26`) and `--cooldown` against the robot PC's installed SDK and firmware before using `--live --iface <iface>`.
-- The `rt/arm_sdk` channel covers arms and waist, not legs, so the dance cannot go through it as written.
-- Add a heartbeat and a watchdog that releases the arms.
-- Test on a gantry with someone holding the remote, and check your robot's joint count and firmware.
+Before visiting the robot, run these from the repository:
+
+```bash
+.venv/bin/python commands.py test
+.venv/bin/python g1_real_bridge.py --test
+~/g1-sdk-env/bin/python g1_phase1_preflight.py --test
+~/g1-sdk-env/bin/python g1_phase1_preflight.py --sdk-audit
+~/g1-camera-env/bin/python g1_camera_preview.py --test
+~/g1-camera-env/bin/python g1_camera_preview.py --check
+```
+
+Try the dry-run with the laptop camera first. In two separate terminals:
+
+```bash
+# Terminal 1
+.venv/bin/python g1_real_bridge.py
+# Terminal 2 (run separately)
+.venv/bin/python commands.py audit --camera webcam
+```
+
+In terminal 1, wait for a heartbeat before typing `arm`. Candidate actions are printed only. Type `stop` to latch STOP; `reset` clears the latch but does not arm. Wait for a fresh heartbeat and explicitly type `arm` again. Close the sender while armed and verify the receiver reports FAULT. Never confuse this test with an emergency stop. `quit` closes the receiver.
+
+At the lab, ask the responsible operator to identify the G1 model, firmware, approved network configuration and safe operating state before connecting the laptop. Confirm the camera host and Ethernet interface; do not assume the example IP is correct.
+
+```bash
+ip -br addr
+ip route
+# Substitute the verified interface name:
+~/g1-sdk-env/bin/python g1_phase1_preflight.py --query --iface YOUR_ETHERNET_INTERFACE
+# Substitute the verified PC2 camera host:
+~/g1-camera-env/bin/python g1_camera_preview.py --host 192.168.123.164
+```
+
+Close the preview before starting recognition. Check your gestures on the robot camera without sending anything:
+
+```bash
+.venv/bin/python gestures.py run --camera g1 --host 192.168.123.164
+```
+
+Then, in two separate terminals:
+
+```bash
+# Terminal 1 (candidate logging only)
+.venv/bin/python g1_real_bridge.py
+# Terminal 2
+.venv/bin/python commands.py audit --camera g1 --host 192.168.123.164
+```
+
+If TeleImager requires its direct API, add `--api direct --port CONFIRMED_COLOR_PORT` to the camera, recognition or sender command. The recognition/sender default to `~/g1-camera-env/bin/python` for their camera worker; override with `--camera-python PATH` if needed. Ensure the native JPEG library is accessible in a new terminal. The worker also looks in `~/.local/libjpeg-turbo/lib64` and `~/.local/libjpeg-turbo/lib`.
+
+Do not install the original perception dependencies in the camera environment or change the robot's onboard software for this initial read-only stage.
+
+## Limitations and gates before physical movement
+
+- `--live` is disabled on this branch. Candidate IDs are hypotheses to compare against the actual firmware response, not permission to execute an action.
+- Software STOP and heartbeat timeout latch the audit receiver, not an emergency stop or a physical release/hold command. A hardware operator must know the approved stop procedure.
+- A heartbeat is generated only after a distinct image is processed; repeated identical images can time out, including a static scene. Content equality cannot prove when a robot camera captured an image. The default 0.75-second watchdog and 1.5-second cooldown are diagnostic defaults, not validated robot safety limits.
+- A moving palm can be classified as WAVE and two palms may be classified as HUG; gesture STOP does not replace an independent operator stop. The original classifier and gesture rules still require subject- and camera-specific testing.
+- UDP is unauthenticated and loopback-only. It is not a safety-rated communication channel.
+- The simulator has exact centre-of-mass information and simulation-specific control. Keep balance with Unitree's supported controller, not the simulation implementation.
+- Physical deployment requires confirmed model/firmware, action availability, supported control ownership, operator-approved motion/stop behavior, supervised test conditions and an independently validated safety procedure.

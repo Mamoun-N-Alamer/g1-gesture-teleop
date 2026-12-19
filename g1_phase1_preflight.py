@@ -11,28 +11,8 @@ import socket
 import time
 import unittest
 
-ADDRESS = ("127.0.0.1", 5005)
-# Candidate mappings, not hardware approvals.
-CANDIDATES = {
-    "POINT": ("right hand up", 23, {"RIGHT"}),
-    "WAVE": ("high wave", 26, {"RIGHT"}),
-    "CLAP": ("clap", 17, {"BOTH"}),
-    "HANDS_UP": ("hands up", 15, {"BOTH"}),
-    "HEART": ("heart", 20, {"BOTH"}),
-    "HUG": ("hug", 19, {"BOTH"}),
-}
-EXPECTED = {name: number for name, number, _ in CANDIDATES.values()}
-EXPECTED["release arm"] = 99
-
-
-def resolve(command, hand):
-    """Return candidate label/id or a clear rejection; never actuate."""
-    if command == "STOP":
-        return "stop-request", "release arm", 99
-    entry = CANDIDATES.get(command)
-    if not entry or hand not in entry[2]:
-        return "unsupported", None, None
-    return "candidate", entry[0], entry[1]
+from protocol import ADDRESS, check
+from safety_supervisor import CANDIDATES, EXPECTED, resolve
 
 
 def validate(data, now, project_check):
@@ -78,7 +58,6 @@ class Audit:
 
 
 def listen():
-    from commands import check  # original project validation thresholds
     audit = Audit()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(ADDRESS)

@@ -15,7 +15,7 @@ import mujoco.viewer
 import numpy as np
 
 import extra_motions
-from commands import ADDRESS, check
+from protocol import ADDRESS, check
 
 SCENE = Path.home() / "unitree_mujoco/unitree_robots/g1/scene_29dof.xml"
 SLEW = 2.4  # rad/s, fastest a joint target may move

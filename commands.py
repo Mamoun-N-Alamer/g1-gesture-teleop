@@ -5,16 +5,18 @@ python commands.py send       (camera + classifier; pair it with simulate.py)
 python commands.py receive    (prints commands instead of moving the robot)
 python commands.py test       (checks the filtering rules, no camera)
 """
+import argparse
 import json
 import math
 import socket
 import sys
 import time
+import uuid
 
-from gestures import MIN_PROBA, SOFT_PROBA, camera_hands, classify, load_classifier, show
+from protocol import ADDRESS, COMMANDS, SOFT, MAX_AGE, MIN_PROBA, SOFT_PROBA, check, audit_packet
+from camera_source import add_camera_arguments
 from wave_detector import WaveDetector
 
-ADDRESS = ("127.0.0.1", 5005)
 # command: (frames needed, seconds between sends, repeat while held)
 RULES = {
     "STOP": (2, 0.5, True),
@@ -30,15 +32,12 @@ COMMAND_MAP = {
     **({"PEACE": ("CLAP", "BOTH")} if PEACE_TRIGGERS_CLAP else {}),
 }
 EXTRA_COMMANDS = ("CLAP", "HANDS_UP", "HEART", "HUG")
-COMMANDS = (*RULES, "WAVE", "DOUBLE_PEACE", *EXTRA_COMMANDS)
-SOFT = ("LIKE", "SALUTE", "PEACE", "DOUBLE_PEACE", *EXTRA_COMMANDS)
 SIDES = ("Left", "Right")
 COMBO_RULES = {
     "DOUBLE_PEACE": (3, 2.5),
     "HEART": (4, 3.0),
     "HUG": (4, 3.5),
 }
-MAX_AGE = 0.5  # seconds; older packets are rejected
 
 # Two-hand geometry thresholds (normalized by average palm size or frame size)
 HEART_TIP_RATIO = 0.90     # max thumb-to-thumb and index-to-index gap / avg palm
@@ -189,49 +188,47 @@ class Interpreter:
         return stops or out  # STOP wins over everything in the same frame
 
 
-def check(data, now):
-    """Return (message, None) for a good packet, else (None, reason)."""
-    try:
-        message = json.loads(data)
-        command, hand = message["command"], message["hand"]
-        hand_y = float(message["hand_y"])
-        confidence = float(message["confidence"])
-        age = now - float(message["timestamp"])
-    except (ValueError, KeyError, TypeError):
-        return None, "bad packet"
-    if command not in COMMANDS:
-        return None, "unknown command"
-    if hand not in ("LEFT", "RIGHT", "BOTH") or not math.isfinite(hand_y):
-        return None, "bad packet"
-    if not -0.1 <= age <= MAX_AGE:
-        return None, "stale"
-    if not (SOFT_PROBA if command in SOFT else MIN_PROBA) <= confidence <= 1:
-        return None, "low confidence"
-    return {"command": command, "hand": hand, "hand_y": hand_y}, None
+def send(camera_args=None, audit=False):
+    from gestures import camera_hands, classify, load_classifier, show
 
-
-def send():
     model = load_classifier()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     interpreter, last = Interpreter(), "-"
-    for frame, hands in camera_hands():
-        for hand in hands:
-            hand["label"], hand["confidence"] = classify(model, hand["vector"])
-        for command, side, hand_y, confidence in interpreter.update(hands, time.monotonic()):
-            packet = {"command": command, "hand": side, "hand_y": round(hand_y, 3),
-                      "confidence": confidence, "timestamp": time.time()}
-            sock.sendto(json.dumps(packet).encode(), ADDRESS)
-            last = f"{side} {command}"
-        for line, hand in enumerate(hands, 1):
-            show(frame, f"{hand['side']}: {hand['label']} {hand['confidence']:.2f}", line)
-        show(frame, f"sent: {last}", 3)
-        by_side = {h["side"]: h for h in hands}
-        if "Left" in by_side and "Right" in by_side:
-            lh, rh = by_side["Left"], by_side["Right"]
-            span = abs(rh["wrist_x"] - lh["wrist_x"])
-            m = heart_metrics(lh, rh)
-            if m is not None:
-                show(frame, f"2H span={span:.2f} | t={m[0]:.2f} i={m[1]:.2f} k={m[2]:.2f} dy={m[3]:.2f}", 4)
+    session = uuid.uuid4().hex
+    seq = 0
+    print(f"Mode: {'AUDIT (no motion)' if audit else 'SIMULATION'}; UDP {ADDRESS}", flush=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        frames = camera_hands(camera_args)
+        try:
+            for frame, hands in frames:
+                for hand in hands:
+                    hand["label"], hand["confidence"] = classify(model, hand["vector"])
+                # Heartbeats are tied to distinct, successfully processed frames.
+                if audit:
+                    sock.sendto(audit_packet(session, seq, time.time()), ADDRESS)
+                    seq += 1
+                for command, side, hand_y, confidence in interpreter.update(hands, time.monotonic()):
+                    if audit:
+                        data = audit_packet(session, seq, time.time(),
+                                            (command, side, round(hand_y, 3), confidence))
+                        seq += 1
+                    else:
+                        packet = {"command": command, "hand": side, "hand_y": round(hand_y, 3),
+                                  "confidence": confidence, "timestamp": time.time()}
+                        data = json.dumps(packet).encode()
+                    sock.sendto(data, ADDRESS)
+                    last = f"{side} {command}"
+                for line, hand in enumerate(hands, 1):
+                    show(frame, f"{hand['side']}: {hand['label']} {hand['confidence']:.2f}", line)
+                show(frame, f"sent: {last}", 3)
+                by_side = {h["side"]: h for h in hands}
+                if "Left" in by_side and "Right" in by_side:
+                    lh, rh = by_side["Left"], by_side["Right"]
+                    span = abs(rh["wrist_x"] - lh["wrist_x"])
+                    m = heart_metrics(lh, rh)
+                    if m is not None:
+                        show(frame, f"2H span={span:.2f} | t={m[0]:.2f} i={m[1]:.2f} k={m[2]:.2f} dy={m[3]:.2f}", 4)
+        finally:
+            frames.close()
 
 
 def receive():
@@ -296,10 +293,19 @@ def test():
 
 
 if __name__ == "__main__":
-    actions = {"send": send, "receive": receive, "test": test}
-    if len(sys.argv) != 2 or sys.argv[1] not in actions:
-        sys.exit(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("send", "audit"):
+        add_camera_arguments(sub.add_parser(name))
+    sub.add_parser("receive")
+    sub.add_parser("test")
+    args = parser.parse_args()
     try:
-        actions[sys.argv[1]]()
+        if args.command in ("send", "audit"):
+            send(args, audit=args.command == "audit")
+        else:
+            {"receive": receive, "test": test}[args.command]()
     except KeyboardInterrupt:
         pass
+    except RuntimeError as error:
+        sys.exit(f"Camera/command error: {error}")

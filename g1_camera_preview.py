@@ -18,6 +18,7 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
+from camera_source import FrameGuard
 
 WINDOW = "G1 head camera (Q / Esc to quit)"
 
@@ -95,22 +96,17 @@ def preview(args, cv2, kind, factory):
         print("Video only — no robot motion commands. Ctrl+C to cancel.", flush=True)
         client, read = open_camera(kind, factory, args.host, args.port)
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-        last_frame = time.monotonic()
+        guard = FrameGuard(args.timeout)
         first = True
         while True:
             sample = read()
             frame = image_data(sample)
-            now = time.monotonic()
-            if frame is not None:
+            if guard.accept(frame):
                 if first:
                     height, width = frame.shape[:2]
                     print(f"Received BGR image: {width} x {height}.", flush=True)
                     first = False
-                last_frame = now
                 cv2.imshow(WINDOW, frame)
-            elif now - last_frame >= args.timeout:
-                raise RuntimeError(f"No usable image for {args.timeout:g} seconds. "
-                                   "Check PC2 service, camera configuration, cable and versions.")
             key = cv2.waitKey(20) & 0xFF
             if key in (ord("q"), 27):
                 break
@@ -178,7 +174,7 @@ class Tests(unittest.TestCase):
 
     def test_preview_exits_and_closes(self):
         client = Mock()
-        client.get_frame.return_value = SimpleNamespace(bgr=SimpleNamespace(shape=(480, 640, 3)))
+        client.get_frame.return_value = SimpleNamespace(bgr=SimpleNamespace(shape=(480, 640, 3), tobytes=lambda: b"frame"))
         cv2 = Mock()
         cv2.waitKey.return_value = ord("q")
         args = SimpleNamespace(host="robot", port=55555, timeout=2)
