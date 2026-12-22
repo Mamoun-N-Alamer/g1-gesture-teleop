@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 
-from protocol import ADDRESS, COMMANDS, SOFT, MAX_AGE, MIN_PROBA, SOFT_PROBA, check, audit_packet
+from protocol import ADDRESS, COMMANDS, SOFT, MAX_AGE, MIN_PROBA, SOFT_PROBA, check, check_audit, audit_packet, finite_number
 from camera_source import add_camera_arguments
 from wave_detector import WaveDetector
 
@@ -197,6 +197,22 @@ class Interpreter:
         return stops or out  # STOP wins over everything in the same frame
 
 
+def prepare_gesture(command, side, hand_y, confidence, audit=False):
+    """Prepare the height field at the sender, not by relaxing the wire parser.
+
+    MediaPipe may estimate a wrist outside the image. During commissioning
+    do not offer a motion candidate based on an out-of-frame wrist. A STOP
+    request remains conservative and only its unused height is saturated.
+    Simulation uses bounded heights for its joint target calculation.
+    A non-finite height is a sender error, never a fresh motion candidate.
+    """
+    if not finite_number(hand_y):
+        raise RuntimeError("non-finite wrist height; sender stopped")
+    if audit and command != "STOP" and not 0 <= hand_y <= 1:
+        return None
+    return command, side, round(max(0.0, min(1.0, hand_y)), 3), confidence
+
+
 def send(camera_args=None, audit=False):
     from gestures import camera_hands, classify, load_classifier, show
 
@@ -216,14 +232,19 @@ def send(camera_args=None, audit=False):
                     sock.sendto(audit_packet(session, seq, time.time()), ADDRESS)
                     seq += 1
                 for command, side, hand_y, confidence in interpreter.update(hands, time.monotonic()):
+                    gesture = prepare_gesture(command, side, hand_y, confidence, audit)
+                    if gesture is None:
+                        last = f"{side} {command} ignored (wrist outside frame)"
+                        print(last, flush=True)
+                        continue
+                    command, side, hand_y, confidence = gesture
                     if audit:
-                        data = audit_packet(session, seq, time.time(),
-                                            (command, side, round(hand_y, 3), confidence))
+                        data = audit_packet(session, seq, time.time(), gesture)
                         seq += 1
                     else:
-                        packet = {"command": command, "hand": side, "hand_y": round(hand_y, 3),
+                        packet = {"command": command, "hand": side, "hand_y": hand_y,
                                   "confidence": confidence, "timestamp": time.time()}
-                        data = json.dumps(packet).encode()
+                        data = json.dumps(packet, allow_nan=False).encode()
                     sock.sendto(data, ADDRESS)
                     last = f"{side} {command}"
                 for line, hand in enumerate(hands, 1):
@@ -301,6 +322,27 @@ def test():
     assert "WAVE" in play(waving)
     assert set(play([[hand("Right", "STOP")]] * 40)) == {"STOP"}
     assert play([[hand("Left", "STOP"), hand("Right", "LIKE")]] * 3) == ["STOP"]
+
+    # A finite off-image wrist must never produce a malformed packet.
+    session = "a" * 32
+    for y, bounded in ((-0.1, 0.0), (1.2, 1.0), (-0.0001, 0.0), (1.0001, 1.0)):
+        assert prepare_gesture("POINT", "RIGHT", y, .9, audit=True) is None
+        stop = prepare_gesture("STOP", "RIGHT", y, .9, audit=True)
+        msg, reason = check_audit(audit_packet(session, 1, 100, stop), 100)
+        assert reason is None and msg["command"] == "STOP" and msg["hand_y"] == bounded
+        sim = prepare_gesture("POINT", "RIGHT", y, .9)
+        assert sim[2] == bounded
+    for y in (0.0, 0.4, 1.0):
+        gesture = prepare_gesture("POINT", "RIGHT", y, .9, audit=True)
+        msg, reason = check_audit(audit_packet(session, 1, 100, gesture), 100)
+        assert reason is None and msg["hand_y"] == y
+    for value in (float("nan"), float("inf"), True):
+        try:
+            prepare_gesture("POINT", "RIGHT", value, .9, audit=True)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("non-finite/invalid height accepted")
 
     good = {"command": "LIKE", "hand": "LEFT", "hand_y": 0.3,
             "confidence": 0.75, "timestamp": 100.0}

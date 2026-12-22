@@ -83,6 +83,18 @@ class Tests(unittest.TestCase):
         self.assertFalse(self.execute()[0])
         self.backend.execute.assert_not_called()
 
+    def test_bad_wire_height_still_faults_and_latch_is_quiet(self):
+        self.point()
+        self.send(("POINT", "RIGHT", 1.2, .99))
+        self.assertEqual(self.approval.supervisor.state, "FAULT")
+        self.assertIn("bad hand_y", self.approval.supervisor.reason)
+        self.assertFalse(self.execute()[0])
+        self.seq += 1
+        self.assertIsNone(self.approval.ingest(audit_packet(SESSION, self.seq, 100),
+                                               100, self.now))
+        self.assertEqual(self.approval.supervisor.state, "FAULT")
+        self.backend.execute.assert_not_called()
+
     def test_foreign_session_faults(self):
         self.point()
         self.send(session="b" * 32)

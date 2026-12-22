@@ -245,6 +245,14 @@ candidate may expire, be replaced or be invalidated by a conflicting gesture,
 STOP or watchdog fault. Reset a latch only after the operator has checked the
 condition; reset requires a new heartbeat and explicit arm.
 
+For audit packets, a finite wrist height outside the image suppresses the
+single-hand motion request at the sender, rather than producing a malformed
+packet. STOP requests retain conservative handling by bounding their height.
+Simulation height is bounded to [0, 1]. Non-finite heights stop the sender.
+The receiver still rejects malformed packets and faults while armed. Ignored
+packets in a latched state no longer flood the operator terminal; use
+`status` to inspect the latch reason.
+
 The five-second approval window is a commissioning convenience, not a safety
 limit or proof that the gesture is still held. A fresh camera heartbeat does
 not prove that the robot is safe or that its network link is healthy. STOP,

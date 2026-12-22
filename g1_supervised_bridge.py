@@ -71,6 +71,10 @@ class Approval:
             elif result == "candidate" and number == ACTION_ID:
                 self.pending = ((msg["session"], msg["seq"]), now + CONFIRM_SECONDS)
                 return "POINT RIGHT candidate: action 23. Operator: type execute 23 within 5 s."
+        # A latched supervisor still processes valid STOP requests, but
+        # ordinary ignored packets must not flood the operator terminal.
+        if result == "latched":
+            return None
         if msg["kind"] == "heartbeat" and result == "heartbeat":
             return None
         if msg["kind"] == "gesture":
@@ -207,7 +211,7 @@ def listen(backend, live):
                 if supervisor.arm(time.monotonic()):
                     supervisor.reason = "manual arm; explicit execute 23 still required"
                 else:
-                    print("ARM denied: reset if latched and wait for fresh heartbeat.", flush=True)
+                    print("ARM denied: already armed, or reset required / heartbeat missing.", flush=True)
             elif command == "stop":
                 approval.stop()
             elif command == "reset":
