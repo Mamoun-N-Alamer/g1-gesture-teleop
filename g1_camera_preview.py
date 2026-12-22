@@ -74,12 +74,20 @@ def open_camera(kind, factory, host, port=None, topic="head_camera"):
             raise
     if kind == "direct":
         # TeleImager 2.0.x uses zmq_port; 2.1.x uses color_port.
-        parameters = inspect.signature(factory).parameters
-        if "color_port" in parameters:
-            port_arg = "color_port"
-        elif "zmq_port" in parameters:
-            port_arg = "zmq_port"
-        else:
+        # In 2.0.8, the public class signature exposes (topic, *args, **kwargs)
+        # through __new__, while __init__ declares the actual port argument.
+        port_arg = None
+        for constructor in (factory, getattr(factory, "__init__", None)):
+            try:
+                parameters = inspect.signature(constructor).parameters
+            except (TypeError, ValueError):
+                continue
+            port_args = [name for name in ("color_port", "zmq_port")
+                         if name in parameters]
+            if len(port_args) == 1:
+                port_arg = port_args[0]
+                break
+        if port_arg is None:
             raise RuntimeError("Unrecognized TeleImageClient constructor; "
                                "check the installed TeleImager version.")
         if port is None:
@@ -87,7 +95,14 @@ def open_camera(kind, factory, host, port=None, topic="head_camera"):
             if not callable(scan):
                 raise ValueError("This API requires --port with the confirmed "
                                  "head camera color ZeroMQ port from PC2.")
-            config, from_server = scan(host)
+            try:
+                config, from_server = scan(host)
+            except Exception as error:
+                raise RuntimeError(
+                    f"Camera configuration query to {host} failed: {error}. "
+                    "Check the camera service on PC2 or supply its confirmed "
+                    "head-camera color port with --port."
+                ) from error
             # Reject cached configurations: the robot may have changed ports.
             if not from_server:
                 raise RuntimeError("Camera configuration server is unreachable; "
@@ -204,6 +219,37 @@ class Tests(unittest.TestCase):
                 self.assertEqual(read, client.get_frame)
                 factory.assert_called_once_with("head_camera", server_host="robot",
                                                 request_bgr=True, **{port_arg: 55555})
+
+    def test_direct_208_wrapped_constructor(self):
+        # Reproduce the class and __init__ signatures observed on the lab laptop.
+        class Client:
+            def __new__(cls, topic, *args, **kwargs):
+                return super().__new__(cls)
+
+            def __init__(self, camera_topic, server_host, zmq_port, request_bgr=False):
+                self.arguments = (camera_topic, server_host, zmq_port, request_bgr)
+
+            def get_frame(self):
+                return None
+
+            @staticmethod
+            def scan(host):
+                return {"head_camera": {"enable_zmq": True, "zmq_port": 55555}}, True
+
+        self.assertNotIn("zmq_port", inspect.signature(Client).parameters)
+        self.assertIn("zmq_port", inspect.signature(Client.__init__).parameters)
+        for port in (None, 55555):
+            with self.subTest(port=port):
+                client, read = open_camera("direct", Client, "robot", port)
+                self.assertEqual(client.arguments, ("head_camera", "robot", 55555, True))
+                self.assertEqual(read, client.get_frame)
+
+    def test_direct_scan_error(self):
+        factory = self.direct_factory("zmq_port")
+        factory.scan = Mock(side_effect=RuntimeError("Failed to get camera configuration."))
+        with self.assertRaisesRegex(RuntimeError, "Check the camera service on PC2"):
+            open_camera("direct", factory, "robot")
+        factory.assert_not_called()
 
     def test_direct_scan_fresh_config(self):
         for port_arg, enable_key, config_key in (
