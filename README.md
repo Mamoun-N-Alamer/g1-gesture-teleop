@@ -97,6 +97,7 @@ G1 camera: isolated camera worker -> local pipe -> perception environment
 | `extra_motions.py` | Pre-solves `CLAP`, `HANDS_UP`, `HEART` and `HUG` arm poses with damped least-squares IK and provides smooth trajectories. |
 | `simulate.py` | 500 Hz physics. Gravity compensation on the upper body, ankle and hip feedback for balance, joint targets limited to 2.4 rad/s and clamped torques. |
 | `g1_real_bridge.py` | Local non-actuating audit receiver: operator commands, candidate action IDs, latched STOP and watchdog. `--live` is disabled. |
+| `g1_supervised_bridge.py` | Separate single-action commissioning bridge; rehearsal by default. Only an operator-confirmed right-hand-up request is supported. |
 | `protocol.py` | Validates and separates legacy simulation packets from versioned audit packets with heartbeat, session and sequence. |
 | `safety_supervisor.py` | Audit state transitions, candidate mapping and cooldown. Not a physical safety controller. |
 | `camera_source.py`, `g1_camera_worker.py` | Select webcam or G1 head camera and isolate TeleImager in a separate interpreter. |
@@ -115,6 +116,7 @@ python simulate.py test        # every motion, headless, without falling
 python g1_real_bridge.py --test # protocol, supervisor, camera framing/timeout tests
 python g1_phase1_preflight.py --test
 python g1_camera_preview.py --test
+python test_supervised_bridge.py # mock single-action approval and failure tests
 ```
 
 They do not test the camera, how well your classifier recognises you, or physical robot hardware.
@@ -181,10 +183,75 @@ Do not install the original perception dependencies in the camera environment or
 
 ## Limitations and gates before physical movement
 
-- `--live` is disabled on this branch. Candidate IDs are hypotheses to compare against the actual firmware response, not permission to execute an action.
+- `g1_real_bridge.py --live` remains disabled. The separate supervised commissioning path below allows only one explicitly approved action. All other candidate IDs are hypotheses, not permission to execute an action.
 - Software STOP and heartbeat timeout latch the audit receiver, not an emergency stop or a physical release/hold command. A hardware operator must know the approved stop procedure.
 - A heartbeat is generated only after a distinct image is processed; repeated identical images can time out, including a static scene. Content equality cannot prove when a robot camera captured an image. The default 0.75-second watchdog and 1.5-second cooldown are diagnostic defaults, not validated robot safety limits.
 - A moving palm can be classified as WAVE and two palms may be classified as HUG; gesture STOP does not replace an independent operator stop. The original classifier and gesture rules still require subject- and camera-specific testing.
 - UDP is unauthenticated and loopback-only. It is not a safety-rated communication channel. The audit receiver intentionally accepts a well-formed, timestamp-valid STOP before session and sequence checks, including a fresh duplicate or another local session. This can cause a nuisance STOP latch but can never authorize motion. Malformed/expired packets are rejected by the protocol. Other commands and heartbeats must pass session and sequence checks.
 - The simulator has exact centre-of-mass information and simulation-specific control. Keep balance with Unitree's supported controller, not the simulation implementation.
 - Physical deployment requires confirmed model/firmware, action availability, supported control ownership, operator-approved motion/stop behavior, supervised test conditions and an independently validated safety procedure.
+
+## Supervised single-action commissioning (laptop camera)
+
+For the first gesture-assisted physical test, keep the classifier on the laptop
+and use the existing Unitree SDK environment. No robot-side software install
+is needed. This is not automatic teleoperation: only `POINT RIGHT` can request
+firmware action 23 (`right_hand_up`), and the operator must confirm the individual
+request. Every process allows at most one SDK execution attempt. The firmware's
+own controller executes the action, not the simulator's joint trajectories.
+
+Close the original audit receiver first (both bridges bind 127.0.0.1:5005).
+Run the offline tests, then rehearse without connecting to the robot SDK:
+
+```bash
+# Terminal 1
+cd ~/g1-gesture-teleop
+~/g1-sdk-env/bin/python test_supervised_bridge.py
+~/g1-sdk-env/bin/python g1_supervised_bridge.py
+```
+
+```bash
+# Terminal 2
+cd ~/g1-gesture-teleop
+.venv/bin/python commands.py audit --camera webcam
+```
+
+Keep hands out of view until terminal 1 reports a fresh heartbeat. Type
+`arm`, then show a right-hand POINT. Once the candidate is printed, type
+`execute 23` in terminal 1 within five seconds. Rehearsal logs the request
+and exits without importing the robot SDK. Try STOP, left POINT and sender
+loss in separate rehearsals; none may produce an accepted request.
+
+Only after a successful rehearsal and the lab operator's explicit approval,
+verify that the Ethernet link is stable, the prior action has completed and
+the robot is in a safe supported posture and a firmware-approved operating
+state for this particular action. Clear the movement area; the operator must
+be present and ready to use the independent approved physical stop procedure.
+Do not run competing motion controllers. Use the operator-confirmed interface
+and FSM ID, not a guessed ID. For example, if `eno1` and FSM 802 have been
+confirmed for this particular robot and session:
+
+```bash
+# Terminal 1, with the rehearsal receiver closed
+~/g1-sdk-env/bin/python g1_supervised_bridge.py --live --iface eno1 --expected-fsm 802
+```
+
+Type `OPERATOR APPROVED` only with the operator's agreement. The bridge queries
+the firmware action list and current FSM. Start or restart terminal 2's webcam
+audit sender, wait for a fresh heartbeat, and repeat the rehearsal sequence.
+The live bridge rechecks the FSM and drains pending UDP packets before accepting
+`execute 23`. Do not type it unless the operator agrees at that moment. A
+candidate may expire, be replaced or be invalidated by a conflicting gesture,
+STOP or watchdog fault. Reset a latch only after the operator has checked the
+condition; reset requires a new heartbeat and explicit arm.
+
+The five-second approval window is a commissioning convenience, not a safety
+limit or proof that the gesture is still held. A fresh camera heartbeat does
+not prove that the robot is safe or that its network link is healthy. STOP,
+Ctrl+C, process exit and heartbeat loss inhibit future requests but cannot
+guarantee cancellation of a request already sent. A zero RPC return code is
+not proof of physical completion. There are no automatic retries or arm release
+commands. After any execution attempt, observe the robot and follow the
+operator's approved stop/recovery procedure; never restart blindly. Do not
+enable other candidate actions or automatic gesture-triggered motion without
+separate hardware validation and a reviewed safety design.
