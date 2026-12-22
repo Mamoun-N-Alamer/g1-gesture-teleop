@@ -12,6 +12,7 @@ No Unitree motion SDK, gesture transmission, or robot control is used.
 import argparse
 import importlib
 import importlib.metadata
+import inspect
 import math
 import sys
 import time
@@ -72,10 +73,40 @@ def open_camera(kind, factory, host, port=None, topic="head_camera"):
             client.close()
             raise
     if kind == "direct":
+        # TeleImager 2.0.x uses zmq_port; 2.1.x uses color_port.
+        parameters = inspect.signature(factory).parameters
+        if "color_port" in parameters:
+            port_arg = "color_port"
+        elif "zmq_port" in parameters:
+            port_arg = "zmq_port"
+        else:
+            raise RuntimeError("Unrecognized TeleImageClient constructor; "
+                               "check the installed TeleImager version.")
         if port is None:
-            raise ValueError("This TeleImager API requires --port with the head "
-                             "camera's confirmed color ZeroMQ port from PC2.")
-        client = factory(topic, server_host=host, color_port=port, request_bgr=True)
+            scan = getattr(factory, "scan", None)
+            if not callable(scan):
+                raise ValueError("This API requires --port with the confirmed "
+                                 "head camera color ZeroMQ port from PC2.")
+            config, from_server = scan(host)
+            # Reject cached configurations: the robot may have changed ports.
+            if not from_server:
+                raise RuntimeError("Camera configuration server is unreachable; "
+                                   "cached configuration not accepted.")
+            head = config.get(topic) if isinstance(config, dict) else None
+            if not isinstance(head, dict):
+                raise RuntimeError(f"Server did not advertise {topic!r}.")
+            enable_key, port_key = (("enable_color_zmq", "color_zmq_port")
+                                    if port_arg == "color_port"
+                                    else ("enable_zmq", "zmq_port"))
+            if head.get(enable_key) is not True:
+                raise RuntimeError("Head camera ZeroMQ color streaming is disabled "
+                                   "or the client/server configuration schemas differ.")
+            if port_key not in head:
+                raise RuntimeError(f"Head camera config does not contain {port_key}. "
+                                   "Verify the PC2 TeleImager version.")
+            port = port_number(head[port_key])
+            print("Head camera configuration:", head, flush=True)
+        client = factory(topic, server_host=host, request_bgr=True, **{port_arg: port})
         return client, client.get_frame
     raise ValueError("Automatic discovery API selected; omit --port or use --api direct.")
 
@@ -146,20 +177,61 @@ class Tests(unittest.TestCase):
             open_camera("discovery", Mock(return_value=client), "robot")
         client.close.assert_called_once()
 
-    def test_direct_requires_port(self):
-        factory = Mock()
+    def direct_factory(self, port_arg="color_port", client=None):
+        factory = Mock(return_value=client or Mock())
+        factory.__signature__ = inspect.Signature([
+            inspect.Parameter("topic", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+            inspect.Parameter("server_host", inspect.Parameter.KEYWORD_ONLY),
+            inspect.Parameter(port_arg, inspect.Parameter.KEYWORD_ONLY),
+            inspect.Parameter("request_bgr", inspect.Parameter.KEYWORD_ONLY),
+        ])
+        factory.scan = None
+        return factory
+
+    def test_direct_requires_port_without_scan(self):
+        factory = self.direct_factory()
         with self.assertRaises(ValueError):
             open_camera("direct", factory, "robot")
         factory.assert_not_called()
 
     def test_direct_camera(self):
-        client = Mock()
-        factory = Mock(return_value=client)
-        result, read = open_camera("direct", factory, "robot", 55555)
-        self.assertIs(result, client)
-        self.assertEqual(read, client.get_frame)
-        factory.assert_called_once_with("head_camera", server_host="robot",
-                                        color_port=55555, request_bgr=True)
+        for port_arg in ("zmq_port", "color_port"):
+            with self.subTest(port_arg=port_arg):
+                client = Mock()
+                factory = self.direct_factory(port_arg, client)
+                result, read = open_camera("direct", factory, "robot", 55555)
+                self.assertIs(result, client)
+                self.assertEqual(read, client.get_frame)
+                factory.assert_called_once_with("head_camera", server_host="robot",
+                                                request_bgr=True, **{port_arg: 55555})
+
+    def test_direct_scan_fresh_config(self):
+        for port_arg, enable_key, config_key in (
+            ("zmq_port", "enable_zmq", "zmq_port"),
+            ("color_port", "enable_color_zmq", "color_zmq_port"),
+        ):
+            with self.subTest(port_arg=port_arg):
+                factory = self.direct_factory(port_arg)
+                factory.scan = Mock(return_value=({"head_camera": {
+                    enable_key: True, config_key: 55555}}, True))
+                open_camera("direct", factory, "robot")
+                factory.scan.assert_called_once_with("robot")
+                factory.assert_called_once_with("head_camera", server_host="robot",
+                                                request_bgr=True, **{port_arg: 55555})
+
+    def test_direct_rejects_cached_missing_disabled_and_wrong_schema(self):
+        valid = {"head_camera": {"enable_zmq": True, "zmq_port": 55555}}
+        for config, fresh in (
+            (valid, False), ({}, True),
+            ({"head_camera": {"enable_zmq": False, "zmq_port": 55555}}, True),
+            ({"head_camera": {"enable_color_zmq": True, "color_zmq_port": 55555}}, True),
+        ):
+            with self.subTest(config=config, fresh=fresh):
+                factory = self.direct_factory("zmq_port")
+                factory.scan = Mock(return_value=(config, fresh))
+                with self.assertRaises(RuntimeError):
+                    open_camera("direct", factory, "robot")
+                factory.assert_not_called()
 
     def test_frame_validation(self):
         good = SimpleNamespace(shape=(480, 640, 3), dtype="uint8")
@@ -176,7 +248,7 @@ class Tests(unittest.TestCase):
         cv2 = Mock()
         cv2.waitKey.return_value = ord("q")
         args = SimpleNamespace(host="robot", port=55555, timeout=2)
-        self.assertEqual(preview(args, cv2, "direct", Mock(return_value=client)), 0)
+        self.assertEqual(preview(args, cv2, "direct", self.direct_factory(client=client)), 0)
         cv2.imshow.assert_called_once()
         client.close.assert_called_once()
         cv2.destroyAllWindows.assert_called_once()
@@ -188,7 +260,7 @@ def main():
     modes.add_argument("--check", action="store_true", help="Check imports; no connection")
     modes.add_argument("--test", action="store_true", help="Run offline mock tests")
     parser.add_argument("--host", default="192.168.123.164", help="PC2 camera server IP")
-    parser.add_argument("--port", type=port_number, help="Confirmed head color ZMQ port (direct API)")
+    parser.add_argument("--port", type=port_number, help="Confirmed head color ZMQ port (optional when server scan is supported)")
     parser.add_argument("--api", choices=("auto", "discovery", "direct"), default="auto")
     parser.add_argument("--timeout", type=positive_seconds, default=10.0,
                         help="Missing-image polling timeout in seconds; not an RPC timeout")
