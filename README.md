@@ -263,3 +263,60 @@ commands. After any execution attempt, observe the robot and follow the
 operator's approved stop/recovery procedure; never restart blindly. Do not
 enable other candidate actions or automatic gesture-triggered motion without
 separate hardware validation and a reviewed safety design.
+
+### Sequential arm-action commissioning (experimental)
+
+After validating POINT RIGHT -> right_hand_up (23) on the physical G1,
+the lab observed `/arm/action/state` transitions 23 -> 99 -> 0.
+The independent SDK listener uses `rt/arm/action/state`.
+Two DDS publishers were visible during discovery, so these transitions
+are diagnostic, not proof of physical readiness or a safety-rated interlock.
+
+Run offline checks:
+
+```bash
+python3 -m unittest test_sequence_bridge test_supervised_bridge test_deployment
+```
+
+Stop any other bridge on local UDP port 5005. Rehearsal, no robot motion:
+
+```bash
+~/g1-sdk-env/bin/python g1_sequence_bridge.py
+# Separate terminal:
+.venv/bin/python commands.py audit --camera webcam
+```
+
+Only after the operator visually confirms readiness, type `ready`,
+wait for a fresh heartbeat, type `arm`, perform POINT RIGHT, and type
+`execute 23` within the candidate window. The rehearsal explicitly simulates
+feedback. Once COMPLETE appears, repeat `ready` and `arm` with a fresh
+gesture. Rehearsal also accepts WAVE RIGHT (26), HANDS_UP BOTH (15),
+and HUG BOTH (19). This does not validate those actions on hardware.
+
+Read-only SDK topic monitor (does not send commands):
+
+```bash
+~/g1-sdk-env/bin/python g1_sequence_bridge.py --monitor --iface eno1
+```
+
+Idle may produce no output. First establish that the monitor receives the
+same sequence as the already validated single-action test. The live
+sequence bridge is experimental, and allows only physically observed
+action 23. It never dispatches action 99, automatically retries, or
+sends any action based on gesture alone. The lab operator must maintain
+exclusive control, approved support/posture, a clear area and an
+independent stop procedure, and verify physical readiness each cycle.
+Check Ethernet and FSM against the approved state before live use.
+No new request is allowed after a fault in the same process. If holding
+persists, use the approved operator recovery procedure, not an automatic
+release or another command. The diagnostic timeout is not a safety limit.
+
+```bash
+~/g1-sdk-env/bin/python g1_sequence_bridge.py --live --iface eno1 --expected-fsm 802
+```
+
+Use FSM 802 only if the operator has reconfirmed that mode on the specific
+robot and approved the action. RPC success alone is not completion; the
+bridge waits for matching feedback, release, idle, and human visual
+confirmation before the next action. STOP and quitting block future
+requests only; they cannot cancel an accepted physical action.
