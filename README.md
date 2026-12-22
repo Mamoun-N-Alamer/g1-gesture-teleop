@@ -357,3 +357,25 @@ case this bridge latches a fault rather than assuming completion.
 Do not blindly retry. Successful tests do not automatically add an
 action to the repeat whitelist. Actions 17 (firmware name clamp) and
 20 (firmware machine-mode restriction) remain excluded.
+
+#### Wave commissioning workaround
+
+Human waving and an open-palm STOP are ambiguous in the current
+recognizer. A live trial of the natural WAVE trigger is not permitted
+in action 26 commissioning. To test the robot's preset wave without
+requiring human waving, select the temporary LIKE RIGHT (thumbs-up)
+trigger explicitly:
+
+```bash
+~/g1-sdk-env/bin/python g1_sequence_bridge.py --commission-action 26 --wave-trigger like
+```
+
+This is rehearsal, with no physical movement; it requires fresh heartbeat,
+manual ready/arm, a right-hand thumbs-up, and `execute 26`. Actual WAVE
+packets are not eligible in this mode. Received STOP packets still latch
+unchanged. This does not improve or validate human-wave recognition and
+does not alter the sender, existing gesture protocol, or live repeat list.
+Only if the specific thumb-up input is reliable in rehearsal and the
+lab operator has approved the actual physical preset may the same
+one-shot config be considered with `--live --iface eno1 --expected-fsm`
+and the operator-confirmed FSM ID. No automatic motion or repeat is enabled.

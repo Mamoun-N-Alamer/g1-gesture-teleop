@@ -28,6 +28,8 @@ class TestSequence(unittest.TestCase):
         self.assertTrue(self.s.arm(self.t))
         gestures = {23: ("POINT", "RIGHT"), 26: ("WAVE", "RIGHT"),
                     15: ("HANDS_UP", "BOTH"), 19: ("HUG", "BOTH")}
+        if aid == 26 and self.s.wave_trigger == "like":
+            gestures[26] = ("LIKE", "RIGHT")
         self.feed((*gestures[aid], .5, .95))
 
     def begin(self, aid=23):
@@ -70,7 +72,8 @@ class TestSequence(unittest.TestCase):
     def test_commission_one_attempt_for_each_selected_id(self):
         for aid in (15, 19, 26):
             with self.subTest(aid=aid):
-                self.s = Sequence(live=True, commission_action=aid)
+                self.s = Sequence(live=True, commission_action=aid,
+                                  wave_trigger="like" if aid == 26 else "wave")
                 self.begin(aid)
                 self.finish(aid)
                 self.assertEqual(self.s.completed, 1)
@@ -124,6 +127,44 @@ class TestSequence(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             backend.execute()
         backend.arm.ExecuteAction.assert_called_once_with(15)
+
+    def test_like_wave_requires_explicit_single_action_selection(self):
+        with self.assertRaises(ValueError):
+            Sequence(wave_trigger="like")
+        with self.assertRaises(ValueError):
+            Sequence(live=True, commission_action=26)
+        self.s = Sequence()
+        self.assertTrue(self.s.ready(self.t))
+        self.heartbeat()
+        self.assertTrue(self.s.arm(self.t))
+        self.feed(("LIKE", "RIGHT", .5, .95))
+        self.assertIsNone(self.s.pending)
+
+    def test_like_wave_requires_right_hand(self):
+        self.s = Sequence(commission_action=26, wave_trigger="like")
+        self.assertTrue(self.s.ready(self.t))
+        self.heartbeat()
+        self.assertTrue(self.s.arm(self.t))
+        self.feed(("LIKE", "LEFT", .5, .95))
+        self.assertIsNone(self.s.pending)
+        self.feed(("LIKE", "RIGHT", .5, .95))
+        self.assertTrue(self.s.eligible(26, self.t))
+
+    def test_raw_wave_rejected_in_alias_commissioning(self):
+        self.s = Sequence(commission_action=26, wave_trigger="like")
+        self.assertTrue(self.s.ready(self.t))
+        self.heartbeat()
+        self.assertTrue(self.s.arm(self.t))
+        self.feed(("WAVE", "RIGHT", .5, .95))
+        self.assertFalse(self.s.eligible(26, self.t))
+
+    def test_stop_overrides_like_candidate(self):
+        self.s = Sequence(commission_action=26, wave_trigger="like")
+        self.prepare(26)
+        self.assertTrue(self.s.eligible(26, self.t))
+        self.feed(("STOP", "RIGHT", .5, .95))
+        self.assertEqual(self.s.phase, "FAULT")
+        self.assertFalse(self.s.eligible(26, self.t))
 
     def test_no_rearm_until_feedback_and_human(self):
         self.begin()

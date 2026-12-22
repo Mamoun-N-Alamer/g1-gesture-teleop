@@ -39,8 +39,14 @@ def parse_state(data):
 
 
 class Sequence:
-    def __init__(self, live=False, commission_action=None):
+    def __init__(self, live=False, commission_action=None, wave_trigger="wave"):
         self.live = live
+        if wave_trigger not in ("wave", "like") or (
+                wave_trigger == "like" and commission_action != 26):
+            raise ValueError("alternative wave trigger requires explicit action 26 commissioning")
+        if live and commission_action == 26 and wave_trigger != "like":
+            raise ValueError("live wave commissioning requires isolated LIKE trigger")
+        self.wave_trigger = wave_trigger
         if commission_action is not None and commission_action not in COMMISSION_ACTIONS:
             raise ValueError("unsupported commissioning action")
         self.commission_action = commission_action
@@ -99,14 +105,23 @@ class Sequence:
             if self.supervisor.state == "ARMED":
                 self.fault("rejected packet: " + reason)
             return "REJECT: " + reason
-        result, _, aid = self.supervisor.handle(msg, now)
+        # Keep the sender/protocol and STOP path intact. The optional
+        # commissioning-only alias uses an already validated LIKE RIGHT
+        # packet for the existing wave candidate, not a raw motion command.
+        mapped_msg = msg
+        if (self.wave_trigger == "like" and msg["kind"] == "gesture"
+                and msg["command"] == "LIKE" and msg["hand"] == "RIGHT"):
+            mapped_msg = dict(msg, command="WAVE")
+        result, _, aid = self.supervisor.handle(mapped_msg, now)
         if self.supervisor.state in ("STOPPED", "FAULT"):
             self.fault(self.supervisor.reason)
         elif self.supervisor.state == "ARMED" and result in (
                 "wrong session", "duplicate/out-of-order", "heartbeat required"):
             self.fault(result)
         elif self.phase == "READY" and self.supervisor.state == "ARMED" and msg["kind"] == "gesture":
-            _, _, mapped = resolve(msg["command"], msg["hand"])
+            _, _, mapped = resolve(mapped_msg["command"], mapped_msg["hand"])
+            if self.wave_trigger == "like" and msg["command"] == "WAVE":
+                mapped = None  # natural waving remains ambiguous with STOP
             if mapped not in self.allowed:
                 self.pending = None
                 return f"{msg['command']} {msg['hand']}: no eligible candidate"
@@ -278,8 +293,8 @@ def monitor(iface):
         fb.close()
 
 
-def run(backend, fb, live, commission_action=None):
-    s = Sequence(live, commission_action)
+def run(backend, fb, live, commission_action=None, wave_trigger="wave"):
+    s = Sequence(live, commission_action, wave_trigger)
     if live and commission_action is not None and getattr(backend, "action_id", None) != commission_action:
         raise RuntimeError("Backend action does not match commissioning selection")
     sim = []
@@ -292,6 +307,8 @@ def run(backend, fb, live, commission_action=None):
             mode = ("LIVE ONE COMMISSIONING ATTEMPT" if live
                     else "REHEARSAL - NO MOTION")
             print(f"[{mode}: {commission_action} / {ACTIONS[commission_action]}] {ADDRESS}")
+            if wave_trigger == "like":
+                print("Commissioning trigger: LIKE RIGHT (thumbs-up). Raw WAVE is not eligible; STOP still latches.")
         else:
             print(f"[{'LIVE REPEAT 23 ONLY' if live else 'REHEARSAL - NO MOTION'}] {ADDRESS}")
         print("Commands: ready, arm, execute ID, status, stop, quit")
@@ -419,6 +436,8 @@ def main():
     modes.add_argument("--monitor", action="store_true", help="read-only SDK arm state listener")
     parser.add_argument("--commission-action", type=int, choices=sorted(COMMISSION_ACTIONS),
                         help="Select one unverified preset; single attempt, rehearsal unless --live")
+    parser.add_argument("--wave-trigger", choices=("wave", "like"), default="wave",
+                        help="Use LIKE RIGHT only for selected action 26 commissioning")
     parser.add_argument("--iface")
     parser.add_argument("--expected-fsm", type=int)
     args = parser.parse_args()
@@ -428,6 +447,10 @@ def main():
         parser.error("--expected-fsm required")
     if args.monitor and args.commission_action is not None:
         parser.error("--monitor cannot commission an action")
+    if args.wave_trigger == "like" and args.commission_action != 26:
+        parser.error("--wave-trigger like requires --commission-action 26")
+    if args.live and args.commission_action == 26 and args.wave_trigger != "like":
+        parser.error("natural WAVE conflicts with STOP; live action 26 commissioning requires --wave-trigger like")
     if args.monitor:
         try:
             monitor(args.iface)
@@ -456,7 +479,7 @@ def main():
                     backend = CommissioningBackend(args.iface, args.expected_fsm, args.commission_action)
             else:
                 backend = None
-            return run(backend, fb, args.live, args.commission_action)
+            return run(backend, fb, args.live, args.commission_action, args.wave_trigger)
         except KeyboardInterrupt:
             print("\nExited. Physical action may continue; use operator stop procedure.")
             return 130
