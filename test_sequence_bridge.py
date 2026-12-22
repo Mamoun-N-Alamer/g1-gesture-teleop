@@ -1,7 +1,8 @@
 import json
 import unittest
 
-from g1_sequence_bridge import Sequence, COMPLETE_TIMEOUT, ACTIONS
+from g1_sequence_bridge import (Sequence, COMPLETE_TIMEOUT, ACTIONS,
+                                CommissioningBackend, verify_commission_action)
 from protocol import audit_packet
 
 
@@ -65,6 +66,64 @@ class TestSequence(unittest.TestCase):
             self.begin()
             self.finish()
         self.assertEqual(self.s.completed, 2)
+
+    def test_commission_one_attempt_for_each_selected_id(self):
+        for aid in (15, 19, 26):
+            with self.subTest(aid=aid):
+                self.s = Sequence(live=True, commission_action=aid)
+                self.begin(aid)
+                self.finish(aid)
+                self.assertEqual(self.s.completed, 1)
+                self.assertFalse(self.s.ready(self.t))
+                self.assertFalse(self.s.arm(self.t))
+                self.assertFalse(self.s.eligible(aid, self.t))
+
+    def test_commission_rejects_other_candidate(self):
+        self.s = Sequence(live=True, commission_action=15)
+        self.prepare(23)
+        self.assertIsNone(self.s.pending)
+        self.assertFalse(self.s.eligible(23, self.t))
+
+    def test_commission_stops_on_fault(self):
+        self.s = Sequence(live=True, commission_action=15)
+        self.begin(15)
+        self.feed(("STOP", "RIGHT", .5, .95))
+        self.assertEqual(self.s.phase, "FAULT")
+        self.assertFalse(self.s.ready(self.t))
+
+    def test_commission_rehearsal_one_attempt(self):
+        self.s = Sequence(commission_action=15)
+        self.begin(15)
+        self.finish(15)
+        self.assertFalse(self.s.ready(self.t))
+
+    def test_other_ids_cannot_be_selected_for_commissioning(self):
+        for aid in (0, 17, 20, 23, 99):
+            with self.assertRaises(ValueError):
+                Sequence(live=True, commission_action=aid)
+
+    def test_commission_firmware_checks(self):
+        entry = {"id": 15, "name": "both_hands_up"}
+        verify_commission_action(0, [[entry], []], 15, 802)
+        verify_commission_action(0, [[dict(entry, fsm=[802])]], 15, 802)
+        for actions in ([[dict(entry, name="other")]],
+                        [[dict(entry, fsm=[500, 501])]],
+                        [[dict(entry, mode_machine=[5, 6])]],
+                        [[entry, entry]], [[]], None):
+            with self.subTest(actions=actions), self.assertRaises(RuntimeError):
+                verify_commission_action(0, actions, 15, 802)
+
+    def test_backend_one_attempt_even_on_error(self):
+        from unittest.mock import Mock
+        backend = CommissioningBackend.__new__(CommissioningBackend)
+        backend.action_id, backend.attempted = 15, False
+        backend.arm = Mock()
+        backend.arm.ExecuteAction.side_effect = RuntimeError("uncertain")
+        with self.assertRaises(RuntimeError):
+            backend.execute()
+        with self.assertRaises(RuntimeError):
+            backend.execute()
+        backend.arm.ExecuteAction.assert_called_once_with(15)
 
     def test_no_rearm_until_feedback_and_human(self):
         self.begin()

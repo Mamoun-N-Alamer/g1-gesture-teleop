@@ -320,3 +320,40 @@ robot and approved the action. RPC success alone is not completion; the
 bridge waits for matching feedback, release, idle, and human visual
 confirmation before the next action. STOP and quitting block future
 requests only; they cannot cancel an accepted physical action.
+
+### Commission another preset (one attempt, not repeat-enabled)
+
+The repeat-enabled physical bridge still permits only action 23.
+For individual commissioning, select one of 15 (`both_hands_up`),
+26 (`wave_above_head`), or 19 (`hug`). Run a rehearsal for that
+specific gesture first. The current classifier sends HANDS_UP BOTH
+when it recognizes a FIST (a single closed fist suffices). Waving and
+hugging may overlap with STOP recognition; do not bypass STOP.
+
+```bash
+~/g1-sdk-env/bin/python g1_sequence_bridge.py --commission-action 15
+```
+
+After `ready`, a fresh heartbeat, `arm`, the selected gesture and
+`execute 15`, expect simulated completion. The operator must check
+that the gesture is reliably recognized and review the specific physical
+motion, support/posture, clearance, exclusive control and independent
+stop before any live commissioning attempt.
+
+```bash
+~/g1-sdk-env/bin/python g1_sequence_bridge.py --live --iface eno1 --expected-fsm 802 --commission-action 15
+```
+
+Only use FSM 802 if reconfirmed by the operator for this specific
+action. Explicit approval is `OPERATOR APPROVED 15`. The selected
+action's firmware ID/name and any advertised FSM restriction are checked;
+unverified machine-mode restrictions are rejected. Only the selected
+gesture can become a candidate. Confirm it explicitly, monitor the
+telemetry and visually verify the resulting motion. No second attempt
+is possible within that commissioning session, regardless of outcome.
+After completion, quit; keep an independent operator stop available.
+A different action may report a different feedback sequence, in which
+case this bridge latches a fault rather than assuming completion.
+Do not blindly retry. Successful tests do not automatically add an
+action to the repeat whitelist. Actions 17 (firmware name clamp) and
+20 (firmware machine-mode restriction) remain excluded.

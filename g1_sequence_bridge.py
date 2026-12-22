@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Supervised multi-action commissioning, default: simulated feedback only.
 
-Live whitelist: only physically commissioned POINT RIGHT / action 23.
+Live repeat whitelist: only physically commissioned POINT RIGHT / action 23.
+A separate explicit commissioning mode permits one selected, unverified action.
 No automatic release, retry, motion on gestures alone, or hardware stop.
 The reported arm state is diagnostic telemetry, not a safety interlock.
 """
@@ -21,6 +22,7 @@ from safety_supervisor import Supervisor, resolve
 ACTIONS = {23: "right_hand_up", 26: "wave_above_head", 15: "both_hands_up",
            19: "hug"}
 LIVE_ACTIONS = {23}
+COMMISSION_ACTIONS = {15, 19, 26}
 TOPIC = "rt/arm/action/state"
 COMPLETE_TIMEOUT = 35.0  # diagnostic timeout, not a physical safety limit
 
@@ -37,9 +39,14 @@ def parse_state(data):
 
 
 class Sequence:
-    def __init__(self, live=False):
+    def __init__(self, live=False, commission_action=None):
         self.live = live
-        self.allowed = LIVE_ACTIONS if live else set(ACTIONS)
+        if commission_action is not None and commission_action not in COMMISSION_ACTIONS:
+            raise ValueError("unsupported commissioning action")
+        self.commission_action = commission_action
+        self.allowed = ({commission_action} if commission_action is not None
+                        else (LIVE_ACTIONS if live else set(ACTIONS)))
+        self.attempted = False
         self.supervisor = Supervisor()
         self.phase = "CHECK"
         self.pending = None
@@ -70,6 +77,8 @@ class Sequence:
         self.tick(now)
         if self.phase not in ("CHECK", "COMPLETE"):
             return False
+        if self.commission_action is not None and self.attempted:
+            return False  # one commissioning attempt, including uncertain outcomes
         # Initial/repeated readiness comes from a local human, not ID 0 alone.
         self.supervisor.reset()
         self.phase, self.reason = "READY", "operator confirmed; wait for a new heartbeat"
@@ -111,6 +120,7 @@ class Sequence:
     def eligible(self, aid, now):
         self.tick(now)
         return (self.phase == "READY" and self.supervisor.state == "ARMED"
+                and not (self.commission_action is not None and self.attempted)
                 and self.supervisor.fresh(now) and self.pending is not None
                 and aid == self.pending[0] and aid in self.allowed)
 
@@ -118,6 +128,7 @@ class Sequence:
         if not self.eligible(aid, now) or self.pending[1] != token:
             return False
         self.action, self.started = aid, now
+        self.attempted = True
         # Keep the heartbeat watchdog armed but suppress all motion candidates.
         self.pending = None
         self.phase, self.reason = "WAIT_ACTION", "request in flight; no more actions"
@@ -135,7 +146,10 @@ class Sequence:
             self._complete()
 
     def _complete(self):
-        self.phase, self.reason = "COMPLETE", "telemetry sequence complete; visually verify before ready"
+        self.phase = "COMPLETE"
+        self.reason = ("commissioning attempt complete; visually verify and quit"
+                       if self.commission_action is not None else
+                       "telemetry sequence complete; visually verify before ready")
         self.completed += 1
 
     def feedback(self, data, received):
@@ -169,6 +183,60 @@ class Sequence:
             pass
         else:
             self.fault(f"unexpected arm feedback: {(aid, name, holding)!r}")
+
+
+def verify_commission_action(code, actions, action_id, expected_fsm):
+    """Require the selected preset's exact identity and no unverified mode constraint."""
+    if (action_id not in COMMISSION_ACTIONS or type(code) is not int or code != 0
+            or not isinstance(actions, list) or not actions
+            or not isinstance(actions[0], list)):
+        raise RuntimeError("Cannot verify firmware action list")
+    matches = [a for a in actions[0] if isinstance(a, dict)
+               and type(a.get("id")) is int and a["id"] == action_id]
+    if len(matches) != 1 or matches[0].get("name") != ACTIONS[action_id]:
+        raise RuntimeError("Selected action identity missing or ambiguous")
+    entry = matches[0]
+    if "mode_machine" in entry:
+        raise RuntimeError("Selected action has an unverified machine-mode constraint")
+    if "fsm" in entry:
+        modes = entry["fsm"]
+        if (not isinstance(modes, list) or not all(type(m) is int for m in modes)
+                or expected_fsm not in modes):
+            raise RuntimeError("Selected action's firmware FSM constraint is not satisfied")
+
+
+class CommissioningBackend:
+    """One explicit attempt for one named preset; never release or retry."""
+    def __init__(self, iface, expected_fsm, action_id):
+        if action_id not in COMMISSION_ACTIONS:
+            raise ValueError("unsupported commissioning action")
+        from unitree_sdk2py.core.channel import ChannelFactoryInitialize
+        from unitree_sdk2py.g1.arm.g1_arm_action_client import G1ArmActionClient
+        from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
+        ChannelFactoryInitialize(0, iface)
+        self.arm = G1ArmActionClient()
+        self.arm.SetTimeout(3.0)
+        self.arm.Init()
+        self.loco = LocoClient()
+        self.loco.SetTimeout(3.0)
+        self.loco.Init()
+        self.expected_fsm, self.action_id = expected_fsm, action_id
+        self.attempted = False
+        code, actions = self.arm.GetActionList()
+        verify_commission_action(code, actions, action_id, expected_fsm)
+        self.verify_state()
+        print(f"Firmware verified: {action_id} / {ACTIONS[action_id]}", flush=True)
+
+    def verify_state(self):
+        result = self.loco.GetFsmId()
+        if result != (0, self.expected_fsm):
+            raise RuntimeError(f"FSM check failed: {result!r}; expected (0, {self.expected_fsm})")
+
+    def execute(self):
+        if self.attempted:
+            raise RuntimeError("Commissioning attempt already consumed")
+        self.attempted = True
+        return self.arm.ExecuteAction(self.action_id)
 
 
 class Feedback:
@@ -210,15 +278,22 @@ def monitor(iface):
         fb.close()
 
 
-def run(backend, fb, live):
-    s = Sequence(live)
+def run(backend, fb, live, commission_action=None):
+    s = Sequence(live, commission_action)
+    if live and commission_action is not None and getattr(backend, "action_id", None) != commission_action:
+        raise RuntimeError("Backend action does not match commissioning selection")
     sim = []
     results = queue.Queue(maxsize=1)
     worker = None
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(ADDRESS)
         sock.setblocking(False)
-        print(f"[{'LIVE REPEAT 23 ONLY' if live else 'REHEARSAL - NO MOTION'}] {ADDRESS}")
+        if commission_action is not None:
+            mode = ("LIVE ONE COMMISSIONING ATTEMPT" if live
+                    else "REHEARSAL - NO MOTION")
+            print(f"[{mode}: {commission_action} / {ACTIONS[commission_action]}] {ADDRESS}")
+        else:
+            print(f"[{'LIVE REPEAT 23 ONLY' if live else 'REHEARSAL - NO MOTION'}] {ADDRESS}")
         print("Commands: ready, arm, execute ID, status, stop, quit")
         print("Each action needs a new visual check, heartbeat, arm, gesture and approval.")
         print("STOP / quit cannot cancel a previously sent robot action.", flush=True)
@@ -287,7 +362,7 @@ def run(backend, fb, live):
                 if worker is not None and worker.is_alive():
                     print("READY denied: previous request still in flight.")
                 elif not s.ready(time.monotonic()):
-                    print("READY denied: completion or operator recovery required; faults cannot be reset here.")
+                    print("READY denied: completion or operator recovery required; commissioning cannot repeat and faults cannot be reset here.")
             elif cmd == "arm":
                 if not s.arm(time.monotonic()):
                     print("ARM denied: operator ready and fresh heartbeat required.")
@@ -314,8 +389,9 @@ def run(backend, fb, live):
                 if not s.begin(aid, token, time.monotonic()):
                     print("EXECUTE denied: pending candidate, heartbeat, or robot state changed.")
                 elif live:
-                    # Only 23 is physically verified. No automatic release or retry.
-                    assert aid == 23
+                    # Only 23 is repeat-enabled; commissioning is a separate one-shot.
+                    if aid != (23 if commission_action is None else commission_action):
+                        raise RuntimeError("Unexpected dispatch ID")
                     worker = threading.Thread(target=request, daemon=False)
                     worker.start()
                 else:
@@ -341,6 +417,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--live", action="store_true")
     modes.add_argument("--monitor", action="store_true", help="read-only SDK arm state listener")
+    parser.add_argument("--commission-action", type=int, choices=sorted(COMMISSION_ACTIONS),
+                        help="Select one unverified preset; single attempt, rehearsal unless --live")
     parser.add_argument("--iface")
     parser.add_argument("--expected-fsm", type=int)
     args = parser.parse_args()
@@ -348,6 +426,8 @@ def main():
         parser.error("--iface required")
     if args.live and args.expected_fsm is None:
         parser.error("--expected-fsm required")
+    if args.monitor and args.commission_action is not None:
+        parser.error("--monitor cannot commission an action")
     if args.monitor:
         try:
             monitor(args.iface)
@@ -359,14 +439,24 @@ def main():
         fb = None
         try:
             if args.live:
-                print("LIVE: only action 23; approved posture/support, clear area, exclusive operator control, independent stop.")
-                if input("Type OPERATOR APPROVED to continue: ").strip() != "OPERATOR APPROVED":
+                if args.commission_action is None:
+                    print("LIVE: only action 23; approved posture/support, clear area, exclusive operator control, independent stop.")
+                    approval = "OPERATOR APPROVED"
+                else:
+                    aid = args.commission_action
+                    print(f"LIVE COMMISSIONING: unverified preset {aid} / {ACTIONS[aid]}; one attempt only.")
+                    print("Operator must review this specific motion, approved support/posture, full swept clearance, exclusive control and independent stop.")
+                    approval = f"OPERATOR APPROVED {aid}"
+                if input(f"Type {approval} to continue: ").strip() != approval:
                     return 1
                 fb = Feedback(args.iface)
-                backend = LiveBackend(args.iface, args.expected_fsm)
+                if args.commission_action is None:
+                    backend = LiveBackend(args.iface, args.expected_fsm)
+                else:
+                    backend = CommissioningBackend(args.iface, args.expected_fsm, args.commission_action)
             else:
                 backend = None
-            return run(backend, fb, args.live)
+            return run(backend, fb, args.live, args.commission_action)
         except KeyboardInterrupt:
             print("\nExited. Physical action may continue; use operator stop procedure.")
             return 130
