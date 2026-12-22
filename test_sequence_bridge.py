@@ -2,7 +2,7 @@ import json
 import unittest
 
 from g1_sequence_bridge import (Sequence, COMPLETE_TIMEOUT, ACTIONS,
-                                CommissioningBackend, verify_commission_action)
+                                CommissioningBackend, verify_commission_action, COMMISSION_RPC_TIMEOUT)
 from protocol import audit_packet
 
 
@@ -127,6 +127,7 @@ class TestSequence(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             backend.execute()
         backend.arm.ExecuteAction.assert_called_once_with(15)
+        backend.arm.SetTimeout.assert_called_once_with(COMMISSION_RPC_TIMEOUT)
 
     def test_like_wave_requires_explicit_single_action_selection(self):
         with self.assertRaises(ValueError):
@@ -227,6 +228,18 @@ class TestSequence(unittest.TestCase):
         self.feedback(0, "", False)
         self.s.result(1)
         self.assertEqual(self.s.phase, "FAULT")
+
+    def test_rpc_timeout_is_terminal_even_if_telemetry_indicates_idle(self):
+        self.s = Sequence(live=True, commission_action=26, wave_trigger="like")
+        self.begin(26)
+        self.feedback(26, ACTIONS[26], False)
+        self.s.result(3104)
+        self.assertEqual(self.s.phase, "FAULT")
+        self.assertIn("RPC timeout", self.s.reason)
+        self.feedback(99, "release_arm", False)
+        self.feedback(0, "", False)
+        self.assertEqual(self.s.completed, 0)
+        self.assertFalse(self.s.ready(self.t))
 
     def test_stop_during_action_is_terminal(self):
         self.begin()

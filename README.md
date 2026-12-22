@@ -379,3 +379,15 @@ Only if the specific thumb-up input is reliable in rehearsal and the
 lab operator has approved the actual physical preset may the same
 one-shot config be considered with `--live --iface eno1 --expected-fsm`
 and the operator-confirmed FSM ID. No automatic motion or repeat is enabled.
+
+After action 26 physically moved in the lab, its RPC returned 3104
+(Unitree client API timeout). Commissioning now gives the single action
+RPC a 15-second response timeout instead of the read-only 3-second
+timeout. The heartbeat, feedback/completion timeout, STOP latch, firmware
+and FSM checks and no-retry policy are unchanged. A timeout still
+faults the session, even if diagnostic telemetry later reports idle.
+The physical outcome must be reviewed by the operator. After a fault the
+bridge prints changes in arm-state telemetry as read-only evidence;
+this cannot authorize a new request or mark a failed RPC complete.
+The extended timeout is an experimental adjustment, not a safety limit
+or guarantee that the RPC will return successfully.

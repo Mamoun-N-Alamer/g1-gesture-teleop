@@ -25,6 +25,7 @@ LIVE_ACTIONS = {23}
 COMMISSION_ACTIONS = {15, 19, 26}
 TOPIC = "rt/arm/action/state"
 COMPLETE_TIMEOUT = 35.0  # diagnostic timeout, not a physical safety limit
+COMMISSION_RPC_TIMEOUT = 15.0  # wait for one RPC response; never retry
 
 
 def parse_state(data):
@@ -154,7 +155,8 @@ class Sequence:
         if self.phase == "FAULT":
             return
         if type(code) is not int or code != 0:
-            self.fault(f"uncertain action request result: {code!r}")
+            detail = " (SDK RPC timeout; physical outcome uncertain)" if code == 3104 else ""
+            self.fault(f"uncertain action request result: {code!r}{detail}")
             return
         self.rpc_ok = True
         if self.phase == "WAIT_RPC":
@@ -251,6 +253,10 @@ class CommissioningBackend:
         if self.attempted:
             raise RuntimeError("Commissioning attempt already consumed")
         self.attempted = True
+        # The action RPC may respond later than a read-only query. Only this
+        # single request gets the longer timeout; state/heartbeat guards remain.
+        self.arm.SetTimeout(COMMISSION_RPC_TIMEOUT)
+        print(f"Commissioning action RPC timeout: {COMMISSION_RPC_TIMEOUT:g} s; no retries", flush=True)
         return self.arm.ExecuteAction(self.action_id)
 
 
@@ -300,6 +306,7 @@ def run(backend, fb, live, commission_action=None, wave_trigger="wave"):
     sim = []
     results = queue.Queue(maxsize=1)
     worker = None
+    last_fault_feedback = None
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(ADDRESS)
         sock.setblocking(False)
@@ -321,6 +328,7 @@ def run(backend, fb, live, commission_action=None, wave_trigger="wave"):
                   f"candidate={s.pending[0] if s.pending else 'none'}; completed={s.completed}", flush=True)
 
         def drain():
+            nonlocal last_fault_feedback
             # Inspect pending input before any local approval.
             s.tick(time.monotonic())
             for _ in range(MAX_DRAIN):
@@ -342,6 +350,11 @@ def run(backend, fb, live, commission_action=None, wave_trigger="wave"):
                     except queue.Empty:
                         break
                     s.feedback(data, stamp)
+                    # Read-only evidence after a fault: never changes phase
+                    # or marks a timed-out request complete.
+                    if s.phase == "FAULT" and data != last_fault_feedback:
+                        print("[FAULT TELEMETRY - READ ONLY]", repr(data)[:512], flush=True)
+                        last_fault_feedback = data
             else:
                 while sim and sim[0][0] <= time.monotonic():
                     stamp, data = sim.pop(0)
