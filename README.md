@@ -100,7 +100,7 @@ G1 camera: isolated camera worker -> local pipe -> perception environment
 | `g1_supervised_bridge.py` | Separate single-action commissioning bridge; rehearsal by default. Only an operator-confirmed right-hand-up request is supported. |
 | `protocol.py` | Validates and separates legacy simulation packets from versioned audit packets with heartbeat, session and sequence. |
 | `safety_supervisor.py` | Audit state transitions, candidate mapping and cooldown. Not a physical safety controller. |
-| `camera_source.py`, `g1_camera_worker.py` | Select webcam or G1 head camera and isolate TeleImager in a separate interpreter. |
+| `camera_source.py`, `g1_camera_worker.py` | Select webcam, TeleImager or native SDK head-camera input in an isolated interpreter (SDK: local inspection only). |
 | `g1_phase1_preflight.py`, `g1_camera_preview.py` | Local SDK audit, read-only action list query, camera dependency check and video preview. |
 | `test_deployment.py` | Offline protocol, supervisor and camera regression tests. |
 
@@ -178,6 +178,39 @@ Then, in two separate terminals:
 ```
 
 The direct TeleImager API automatically queries the live server configuration when no port is supplied. It uses `zmq_port` with TeleImager 2.0.x and `color_port` with 2.1.x; use compatible client/server versions. Cached server configurations are rejected. If discovery is unavailable, specify the independently confirmed color ZeroMQ port using `--api direct --port CONFIRMED_COLOR_PORT` in the camera, recognition or sender command. The recognition/sender default to `~/g1-camera-env/bin/python` for their camera worker; override with `--camera-python PATH` if needed. Ensure the native JPEG library is accessible in a new terminal. The worker also looks in `~/.local/libjpeg-turbo/lib64` and `~/.local/libjpeg-turbo/lib`. Set `G1_TURBOJPEG_ROOT=/path/to/install` in the sender environment to override that install root; the existing `LD_LIBRARY_PATH` is preserved. Both webcam and G1 sources require three-channel uint8 BGR frames.
+
+### Native G1 camera (SDK VideoClient, recognition only)
+
+On an EDU robot where the native camera service is already active, the SDK
+`VideoClient.GetImageSample()` may return the head-camera JPEG over DDS
+without a TeleImager server. On the tested G1 this returned a JPEG and
+displayed live images at a laptop-limited 10 FPS. This is firmware-dependent;
+verify the intended camera visually, the frame rate, stability and
+classification before considering other uses.
+
+Keep all bridges/UDP senders closed. On the laptop, with the verified robot
+Ethernet interface (here `eno1`), SDK and OpenCV installed in
+`~/g1-sdk-env`, and the perception requirements in `.venv`:
+
+```bash
+# Static labels only, no motion or UDP:
+.venv/bin/python gestures.py run --camera g1-sdk --sdk-iface eno1
+
+# Full gesture interpreter (including two-hand/dynamic gestures), no UDP:
+.venv/bin/python commands.py inspect --camera g1-sdk --sdk-iface eno1
+```
+
+Use one camera process at a time; press q to exit. The SDK worker uses
+domain 0 on the explicitly selected interface: connect only to the intended
+robot network, as DDS service discovery is not scoped by a PC2 IP.
+The worker requests JPEGs at up to 10 Hz, decodes BGR via OpenCV, rejects
+invalid/identical frames and fails closed on request or pipe errors. This
+does not establish the sensor capture time or a safety-rated watchdog.
+No TeleImager install or robot service changes are needed for this backend.
+The existing webcam and TeleImager options are unchanged. `commands.py send`
+and `commands.py audit` deliberately do **not** accept `g1-sdk` until the
+native-camera recognition and timing have been separately commissioned.
+No live bridge or motion policy is changed by this addition.
 
 Do not install the original perception dependencies in the camera environment or change the robot's onboard software for this initial read-only stage.
 

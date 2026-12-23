@@ -2,6 +2,7 @@
 """Turns gestures into commands and sends them over UDP.
 
 python commands.py send       (camera + classifier; pair it with simulate.py)
+python commands.py inspect    (recognition + interpreted gestures; no UDP)
 python commands.py receive    (prints commands instead of moving the robot)
 python commands.py test       (checks the filtering rules, no camera)
 """
@@ -214,6 +215,8 @@ def prepare_gesture(command, side, hand_y, confidence, audit=False):
 
 
 def send(camera_args=None, audit=False):
+    if getattr(camera_args, "camera", None) == "g1-sdk":
+        raise RuntimeError("g1-sdk is recognition-only until separately commissioned; use inspect")
     from gestures import camera_hands, classify, load_classifier, show
 
     model = load_classifier()
@@ -259,6 +262,29 @@ def send(camera_args=None, audit=False):
                         show(frame, f"2H span={span:.2f} | t={m[0]:.2f} i={m[1]:.2f} k={m[2]:.2f} dy={m[3]:.2f}", 4)
         finally:
             frames.close()
+
+
+def inspect(camera_args=None):
+    """Run the real interpreter locally without creating a command socket."""
+    from gestures import camera_hands, classify, load_classifier, show
+
+    model = load_classifier()
+    interpreter = Interpreter()
+    last = "-"
+    print("INSPECT: local gesture recognition only; no UDP or motion requests", flush=True)
+    frames = camera_hands(camera_args)
+    try:
+        for frame, hands in frames:
+            for line, hand in enumerate(hands, 1):
+                hand["label"], hand["confidence"] = classify(model, hand["vector"])
+                show(frame, f"{hand['side']}: {hand['label']} {hand['confidence']:.2f}", line)
+            for command, side, hand_y, confidence in interpreter.update(hands, time.monotonic()):
+                gesture = prepare_gesture(command, side, hand_y, confidence, audit=True)
+                last = f"{side} {command}" if gesture else f"{side} {command} (wrist outside frame)"
+                print(f"Detected: {last}", flush=True)
+            show(frame, f"Detected: {last} | no motion", 3)
+    finally:
+        frames.close()
 
 
 def receive():
@@ -361,12 +387,16 @@ if __name__ == "__main__":
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("send", "audit"):
         add_camera_arguments(sub.add_parser(name))
+    add_camera_arguments(sub.add_parser("inspect", help="Interpret gestures locally; no UDP"),
+                         allow_sdk=True)
     sub.add_parser("receive")
     sub.add_parser("test")
     args = parser.parse_args()
     try:
         if args.command in ("send", "audit"):
             send(args, audit=args.command == "audit")
+        elif args.command == "inspect":
+            inspect(args)
         else:
             {"receive": receive, "test": test}[args.command]()
     except KeyboardInterrupt:

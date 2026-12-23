@@ -5,12 +5,13 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import time
 import unittest
 from types import SimpleNamespace
 
-from camera_source import FrameGuard, HEADER, MAGIC, PipeCameraSource, read_image_bytes
+from camera_source import (FrameGuard, HEADER, MAGIC, PipeCameraSource, read_image_bytes,
+                           add_camera_arguments, decode_sdk_image, open_g1_sdk_local)
 from protocol import check, check_audit, audit_packet
 from safety_supervisor import Supervisor
 
@@ -230,6 +231,165 @@ class CameraTests(unittest.TestCase):
                 read_image_bytes(r, .5)
         finally:
             os.close(r)
+
+
+class NativeSDKCameraTests(unittest.TestCase):
+    def args(self, **values):
+        defaults = dict(camera="g1-sdk", camera_python=sys.executable,
+                        sdk_iface="eno1", host="unused", api="auto", port=None,
+                        camera_timeout=2., camera_startup_timeout=20.)
+        return SimpleNamespace(**{**defaults, **values})
+
+    def test_cli_sdk_opt_in(self):
+        import argparse
+        parser = argparse.ArgumentParser()
+        add_camera_arguments(parser, allow_sdk=True)
+        args = parser.parse_args(["--camera", "g1-sdk", "--sdk-iface", "eno1"])
+        self.assertEqual(args.camera, "g1-sdk")
+        self.assertEqual(args.sdk_iface, "eno1")
+        sender = argparse.ArgumentParser()
+        add_camera_arguments(sender)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            sender.parse_args(["--camera", "g1-sdk"])
+
+    def test_sdk_default_environment_and_no_turbojpeg_injection(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            python = home / "g1-sdk-env/bin/python"
+            python.parent.mkdir(parents=True)
+            python.touch()
+            turbo = home / ".local/libjpeg-turbo/lib"
+            turbo.mkdir(parents=True)
+            with patch("camera_source.Path.home", return_value=home):
+                with patch.dict(os.environ, {"G1_TURBOJPEG_ROOT": str(turbo.parent),
+                                             "LD_LIBRARY_PATH": "/existing"}):
+                    with patch("camera_source.subprocess.Popen") as popen:
+                        PipeCameraSource(self.args(camera_python=None))
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[0], str(python))
+        self.assertEqual(cmd[cmd.index("--camera") + 1], "g1-sdk")
+        self.assertEqual(cmd[cmd.index("--sdk-iface") + 1], "eno1")
+        self.assertNotIn("--host", cmd)
+        self.assertNotIn("--port", cmd)
+        self.assertEqual(popen.call_args.kwargs["env"]["LD_LIBRARY_PATH"], "/existing")
+
+    def test_sdk_iface_required_and_teleimager_options_rejected(self):
+        for kwargs in (dict(sdk_iface=None), dict(sdk_iface=""),
+                       dict(port=55555), dict(api="direct")):
+            with self.subTest(kwargs=kwargs), patch("camera_source.subprocess.Popen") as popen:
+                with self.assertRaises(RuntimeError):
+                    PipeCameraSource(self.args(**kwargs))
+                popen.assert_not_called()
+
+    def test_sdk_decode_good_frame(self):
+        cv2, np = Mock(), Mock()
+        frame = SimpleNamespace(shape=(1, 2, 3), dtype="uint8", nbytes=6)
+        cv2.imdecode.return_value = frame
+        result = decode_sdk_image(0, b"\xff\xd8jpeg", cv2, np)
+        self.assertIs(result, frame)
+        np.frombuffer.assert_called_once_with(b"\xff\xd8jpeg", dtype=np.uint8)
+        cv2.imdecode.assert_called_once_with(np.frombuffer.return_value, cv2.IMREAD_COLOR)
+
+    def test_sdk_bad_response_does_not_decode(self):
+        for code, data in ((3104, b"\xff\xd8jpeg"), (0, b""), (0, b"bad")):
+            with self.subTest(code=code, data=data):
+                cv2, np = Mock(), Mock()
+                with self.assertRaises(RuntimeError):
+                    decode_sdk_image(code, data, cv2, np)
+                cv2.imdecode.assert_not_called()
+
+    def test_sdk_invalid_decoded_frame(self):
+        for frame in (None, SimpleNamespace(shape=(1, 1, 3), dtype="float32", nbytes=12),
+                      SimpleNamespace(shape=(4096, 4096, 3), dtype="uint8", nbytes=50331648)):
+            with self.subTest(frame=frame):
+                cv2, np = Mock(), Mock()
+                cv2.imdecode.return_value = frame
+                with self.assertRaises(RuntimeError):
+                    decode_sdk_image(0, b"\xff\xd8jpeg", cv2, np)
+
+    def test_native_source_uses_video_client_and_rejects_failed_rpc(self):
+        client = Mock()
+        client.GetImageSample.side_effect = [(0, b"\xff\xd8jpeg"), (3104, b"")]
+        cv2, np, initialize = Mock(), Mock(), Mock()
+        frame = SimpleNamespace(shape=(1, 1, 3), dtype="uint8", nbytes=3,
+                                tobytes=lambda: b"abc")
+        cv2.imdecode.return_value = frame
+        modules = {
+            "cv2": cv2, "numpy": np,
+            "unitree_sdk2py.core.channel": SimpleNamespace(ChannelFactoryInitialize=initialize),
+            "unitree_sdk2py.go2.video.video_client": SimpleNamespace(VideoClient=lambda: client),
+        }
+        with patch.dict(sys.modules, modules):
+            with patch("camera_source.time.sleep") as sleep, patch("camera_source.time.monotonic", return_value=1.0):
+                source = open_g1_sdk_local(self.args())
+                try:
+                    self.assertIs(source.read(), frame)
+                    with self.assertRaisesRegex(RuntimeError, "3104"):
+                        source.read()
+                finally:
+                    source.close()
+        initialize.assert_called_once_with(0, "eno1")
+        client.SetTimeout.assert_called_once_with(2.)
+        client.Init.assert_called_once()
+        self.assertEqual(client.GetImageSample.call_count, 2)
+        self.assertGreater(sleep.call_args.args[0], 0)  # rate-limited second request
+
+    def test_sdk_worker_isolates_native_stdout(self):
+        # Run the actual worker entrypoint with a fake SDK source. A native
+        # library writing to fd 1 must not corrupt the dedicated image pipe.
+        script = """
+import os
+import sys
+from types import SimpleNamespace
+import g1_camera_worker as worker
+class FakeSource:
+    n = 0
+    def read(self):
+        self.n += 1
+        if self.n > 1:
+            raise RuntimeError("mock capture fault")
+        os.write(1, b"native SDK log\\n")
+        print("Python SDK log")
+        return SimpleNamespace(shape=(1, 1, 3), tobytes=lambda: b"abc")
+    def close(self):
+        pass
+worker.open_g1_sdk_local = lambda args: FakeSource()
+sys.argv = ["g1_camera_worker.py", "--camera", "g1-sdk", "--sdk-iface", "eno1"]
+sys.exit(worker.main())
+"""
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                timeout=5, cwd=Path(__file__).resolve().parent)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, HEADER.pack(MAGIC, 1, 1, 3) + b"abc")
+        self.assertIn(b"native SDK log", result.stderr)
+        self.assertIn(b"Python SDK log", result.stderr)
+        self.assertIn(b"mock capture fault", result.stderr)
+
+    def test_sdk_sender_guard(self):
+        from commands import send
+        with patch("commands.socket.socket") as sock:
+            with self.assertRaisesRegex(RuntimeError, "recognition-only"):
+                send(self.args(), audit=True)
+            sock.assert_not_called()
+
+    def test_inspect_combined_gestures_without_udp(self):
+        from commands import inspect
+        # Two open palms sufficiently far apart -> HUG through actual Interpreter.
+        def frames():
+            for _ in range(5):
+                yield None, [dict(side="Left", vector=None, wrist_x=.15, wrist_y=.4),
+                             dict(side="Right", vector=None, wrist_x=.85, wrist_y=.4)]
+
+        gestures = SimpleNamespace(camera_hands=lambda args: frames(),
+                                   classify=lambda model, vector: ("STOP", .95),
+                                   load_classifier=lambda: None, show=Mock())
+        with patch.dict(sys.modules, {"gestures": gestures}):
+            with patch("commands.socket.socket") as sock, patch("builtins.print") as output:
+                inspect(self.args())
+                sock.assert_not_called()
+                self.assertTrue(any("Detected: BOTH HUG" in str(call)
+                                    for call in output.call_args_list))
+
 
 
 def run_tests():

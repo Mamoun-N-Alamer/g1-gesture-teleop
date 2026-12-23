@@ -18,16 +18,19 @@ def positive_seconds(value):
     return seconds
 
 
-def add_camera_arguments(parser):
-    parser.add_argument("--camera", choices=("webcam", "g1"), default="webcam")
+def add_camera_arguments(parser, *, allow_sdk=False):
+    choices = ("webcam", "g1", "g1-sdk") if allow_sdk else ("webcam", "g1")
+    parser.add_argument("--camera", choices=choices, default="webcam")
+    if allow_sdk:
+        parser.add_argument("--sdk-iface", help="Verified robot Ethernet interface for g1-sdk (e.g. eno1)")
     parser.add_argument("--camera-index", type=int, default=0)
     parser.add_argument("--host", default="192.168.123.164", help="G1 camera server address")
     parser.add_argument("--port", type=int, help="Confirmed color ZeroMQ port for direct API")
     parser.add_argument("--camera-timeout", type=positive_seconds, default=2.0,
                         help="Timeout for unchanged/missing images (seconds)")
     parser.add_argument("--api", choices=("auto", "discovery", "direct"), default="auto")
-    parser.add_argument("--camera-python", default=str(Path.home() / "g1-camera-env/bin/python"),
-                        help="Interpreter in the dedicated TeleImager environment")
+    parser.add_argument("--camera-python",
+                        help="Override worker Python (defaults to ~/g1-camera-env/bin/python or ~/g1-sdk-env/bin/python)")
     parser.add_argument("--camera-startup-timeout", type=positive_seconds, default=20.0)
 
 
@@ -80,7 +83,7 @@ class CameraSource:
 
 
 def open_source(args=None):
-    """Open a webcam or G1 image-only subscription; lazily import drivers."""
+    """Open a webcam or G1 image-only source; lazily import drivers."""
     if args is None:
         from types import SimpleNamespace
         args = SimpleNamespace(camera="webcam", camera_index=0, camera_timeout=2.0)
@@ -97,6 +100,8 @@ def open_source(args=None):
 
         return CameraSource(read, cap.release, args.camera_timeout)
 
+    if args.camera not in ("g1", "g1-sdk"):
+        raise RuntimeError(f"Unsupported camera source: {args.camera}")
     return PipeCameraSource(args)
 
 
@@ -114,6 +119,55 @@ def open_g1_local(args):
         kind = "direct"
     client, read = open_camera(kind, factory, args.host, port)
     return CameraSource(lambda: image_data(read()), client.close, args.camera_timeout)
+
+
+def decode_sdk_image(code, data, cv2, np):
+    """Reject failed, malformed or oversized native SDK responses."""
+    if code != 0:
+        raise RuntimeError(f"SDK camera request failed (code {code}); no automatic retry")
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        raise RuntimeError("Empty or oversized SDK camera image")
+    jpeg = bytes(data)
+    if not jpeg.startswith(b"\xff\xd8"):
+        raise RuntimeError("SDK camera response is not JPEG")
+    frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if not valid_bgr_image(frame) or frame.nbytes > MAX_IMAGE_BYTES:
+        raise RuntimeError("SDK camera JPEG did not decode to a bounded uint8 BGR frame")
+    return frame
+
+
+def sdk_interface(args):
+    iface = getattr(args, "sdk_iface", None)
+    if not iface or not iface.strip():
+        raise RuntimeError("g1-sdk requires --sdk-iface with the verified Ethernet interface")
+    if args.port is not None or args.api != "auto":
+        raise RuntimeError("--port and --api apply only to the TeleImager backend")
+    return iface
+
+
+def open_g1_sdk_local(args):
+    """Video-only DDS client, isolated from the perception interpreter."""
+    iface = sdk_interface(args)
+    import cv2
+    import numpy as np
+    from unitree_sdk2py.core.channel import ChannelFactoryInitialize
+    from unitree_sdk2py.go2.video.video_client import VideoClient
+
+    ChannelFactoryInitialize(0, iface)
+    client = VideoClient()
+    client.SetTimeout(min(3.0, args.camera_timeout))
+    client.Init()
+    next_request = 0.0
+
+    def read():
+        nonlocal next_request
+        time.sleep(max(0.0, next_request - time.monotonic()))
+        next_request = time.monotonic() + 0.1  # tested upper request rate: 10 Hz
+        return decode_sdk_image(*client.GetImageSample(), cv2, np)
+
+    # The isolated process owns the SDK/DDS context. Parent closes the pipe
+    # and terminates the process on exit, missing frames or a stalled RPC.
+    return CameraSource(read, lambda: None, args.camera_timeout)
 
 
 # Local anonymous pipe framing, never exposed on the robot network.
@@ -145,24 +199,33 @@ def read_image_bytes(fd, timeout):
 
 
 class PipeCameraSource:
-    """G1 reader runs in a separate process so TeleImager dependencies stay isolated."""
+    """Run the selected robot camera in its own dependency/DDS process."""
     def __init__(self, args):
-        python = Path(args.camera_python).expanduser()
+        backend = getattr(args, "camera", "g1")
+        if backend not in ("g1", "g1-sdk"):
+            raise RuntimeError(f"Unsupported worker backend: {backend}")
+        iface = sdk_interface(args) if backend == "g1-sdk" else None
+        default_env = "g1-sdk-env" if iface is not None else "g1-camera-env"
+        python = Path(args.camera_python or Path.home() / default_env / "bin/python").expanduser()
         if not python.is_file():
             raise RuntimeError(f"Camera interpreter missing: {python}")
         worker = Path(__file__).resolve().with_name("g1_camera_worker.py")
-        cmd = [str(python), "-u", str(worker), "--host", args.host, "--api", args.api,
+        cmd = [str(python), "-u", str(worker), "--camera", backend,
                "--camera-timeout", str(args.camera_timeout)]
-        if args.port is not None:
-            cmd += ["--port", str(args.port)]
         env = os.environ.copy()
-        lib_root = Path(env.get("G1_TURBOJPEG_ROOT", str(Path.home() / ".local/libjpeg-turbo"))).expanduser()
-        native = [str(lib_root / name) for name in ("lib64", "lib")
-                  if (lib_root / name).is_dir()]
-        if native:
-            if env.get("LD_LIBRARY_PATH"):
-                native.append(env["LD_LIBRARY_PATH"])
-            env["LD_LIBRARY_PATH"] = ":".join(native)
+        if backend == "g1-sdk":
+            cmd += ["--sdk-iface", iface]
+        else:
+            cmd += ["--host", args.host, "--api", args.api]
+            if args.port is not None:
+                cmd += ["--port", str(args.port)]
+            lib_root = Path(env.get("G1_TURBOJPEG_ROOT", str(Path.home() / ".local/libjpeg-turbo"))).expanduser()
+            native = [str(lib_root / name) for name in ("lib64", "lib")
+                      if (lib_root / name).is_dir()]
+            if native:
+                if env.get("LD_LIBRARY_PATH"):
+                    native.append(env["LD_LIBRARY_PATH"])
+                env["LD_LIBRARY_PATH"] = ":".join(native)
         self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, env=env)
         self.timeout = args.camera_timeout
         self.startup_timeout = args.camera_startup_timeout

@@ -1,21 +1,29 @@
-"""Video-only worker run by the perception process in g1-camera-env."""
+"""Video-only worker in the selected dedicated camera/SDK environment."""
 import argparse
 import contextlib
+import os
 import sys
 
-from camera_source import add_camera_arguments, open_g1_local, HEADER, MAGIC, MAX_IMAGE_BYTES
+from camera_source import (add_camera_arguments, open_g1_local, open_g1_sdk_local,
+                           HEADER, MAGIC, MAX_IMAGE_BYTES)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_camera_arguments(parser)
+    add_camera_arguments(parser, allow_sdk=True)
     args = parser.parse_args()
     binary = sys.stdout.buffer
+    if args.camera == "g1-sdk":
+        # Native DDS/SDK libraries may write directly to fd 1. Keep the
+        # original pipe descriptor solely for image packets.
+        binary = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     # Third-party Python logs go to stderr, never to the image pipe.
     with contextlib.redirect_stdout(sys.stderr):
         source = None
         try:
-            source = open_g1_local(args)
+            source = (open_g1_sdk_local(args) if args.camera == "g1-sdk"
+                      else open_g1_local(args))
             while True:
                 frame = source.read()
                 height, width = frame.shape[:2]
@@ -31,8 +39,12 @@ def main():
             print(f"G1 camera worker: {error}", file=sys.stderr)
             return 1
         finally:
-            if source is not None:
-                source.close()
+            try:
+                if source is not None:
+                    source.close()
+            finally:
+                if args.camera == "g1-sdk":
+                    binary.close()
 
 
 if __name__ == "__main__":

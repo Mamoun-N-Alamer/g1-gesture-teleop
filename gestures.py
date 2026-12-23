@@ -217,7 +217,7 @@ if __name__ == "__main__":
     collect_parser = sub.add_parser("collect")
     collect_parser.add_argument("label", type=str.upper, choices=LABELS)
     run_parser = sub.add_parser("run", help="Show classifications; no UDP or motion")
-    add_camera_arguments(run_parser)
+    add_camera_arguments(run_parser, allow_sdk=True)
     args = parser.parse_args()
     try:
         if args.command == "collect":
