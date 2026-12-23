@@ -11,7 +11,7 @@ import unittest
 from types import SimpleNamespace
 
 from camera_source import (FrameGuard, HEADER, MAGIC, PipeCameraSource, read_image_bytes,
-                           add_camera_arguments, decode_sdk_image, open_g1_sdk_local)
+                           add_camera_arguments, decode_sdk_image, open_g1_sdk_local, SDK_FRAME_REQUEST)
 from protocol import check, check_audit, audit_packet
 from safety_supervisor import Supervisor
 
@@ -358,19 +358,84 @@ sys.argv = ["g1_camera_worker.py", "--camera", "g1-sdk", "--sdk-iface", "eno1"]
 sys.exit(worker.main())
 """
         result = subprocess.run([sys.executable, "-c", script], capture_output=True,
-                                timeout=5, cwd=Path(__file__).resolve().parent)
+                                input=SDK_FRAME_REQUEST * 2, timeout=5, cwd=Path(__file__).resolve().parent)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, HEADER.pack(MAGIC, 1, 1, 3) + b"abc")
         self.assertIn(b"native SDK log", result.stderr)
         self.assertIn(b"Python SDK log", result.stderr)
         self.assertIn(b"mock capture fault", result.stderr)
+        # No demand -> no capture and no binary output, only clean EOF.
+        idle = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                              input=b"", timeout=5, cwd=Path(__file__).resolve().parent)
+        self.assertEqual(idle.returncode, 0)
+        self.assertEqual(idle.stdout, b"")
+        self.assertNotIn(b"native SDK log", idle.stderr)
+        invalid = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                 input=b"X", timeout=5, cwd=Path(__file__).resolve().parent)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, b"")
+
+    def test_sdk_pull_request_for_each_read(self):
+        with patch("camera_source.subprocess.Popen") as popen:
+            with patch("camera_source.read_image_bytes", return_value=(1, 1, b"abc")) as read_frame:
+                process = popen.return_value
+                process.stdin.write.return_value = 1
+                source = PipeCameraSource(self.args())
+                self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.PIPE)
+                self.assertEqual(process.stdin.write.call_count, 0)
+                self.assertEqual(source.read().tobytes(), b"abc")
+                self.assertEqual(source.read().tobytes(), b"abc")
+                self.assertEqual(process.stdin.write.call_count, 2)
+                process.stdin.write.assert_called_with(SDK_FRAME_REQUEST)
+                self.assertEqual(read_frame.call_args_list[0].args[1], 20.)
+                self.assertEqual(read_frame.call_args_list[1].args[1], 2.)
+                source.close()
+                process.stdin.close.assert_called_once()
 
     def test_sdk_sender_guard(self):
         from commands import send
         with patch("commands.socket.socket") as sock:
-            with self.assertRaisesRegex(RuntimeError, "recognition-only"):
-                send(self.args(), audit=True)
+            with self.assertRaisesRegex(RuntimeError, "supervised audit"):
+                send(self.args(), audit=False)
             sock.assert_not_called()
+
+    def test_native_audit_allowlist_and_packets(self):
+        from commands import send, native_audit_allowed
+        from protocol import ADDRESS
+        self.assertTrue(native_audit_allowed("POINT", "RIGHT"))
+        self.assertTrue(native_audit_allowed("HANDS_UP", "BOTH"))
+        for side in ("LEFT", "RIGHT", "BOTH"):
+            self.assertTrue(native_audit_allowed("STOP", side))
+        for command in ("WAVE", "HUG", "HEART", "LIKE", "CLAP", "SALUTE"):
+            for side in ("LEFT", "RIGHT", "BOTH"):
+                self.assertFalse(native_audit_allowed(command, side))
+        self.assertFalse(native_audit_allowed("POINT", "LEFT"))
+        # Feed controlled interpreter outputs to the actual sender, intercept
+        # the socket so no UDP or robot calls occur during the unit test.
+        def frames():
+            yield None, []
+        events = [("WAVE", "RIGHT", .5, .9), ("HUG", "BOTH", .5, .9),
+                  ("POINT", "RIGHT", .5, .9), ("HANDS_UP", "BOTH", .5, .9),
+                  ("STOP", "LEFT", .5, .9)]
+        gestures = SimpleNamespace(camera_hands=lambda args: frames(),
+                                   classify=Mock(), load_classifier=lambda: None,
+                                   show=Mock())
+        with patch.dict(sys.modules, {"gestures": gestures}):
+            with patch("commands.socket.socket") as socket_factory, patch("commands.time.time", return_value=WHEN):
+                with patch("commands.Interpreter.update", return_value=events):
+                    with patch("builtins.print"):
+                        send(self.args(), audit=True)
+        sock = socket_factory.return_value.__enter__.return_value
+        packets = []
+        for call in sock.sendto.call_args_list:
+            data, address = call.args
+            self.assertEqual(address, ADDRESS)
+            msg, reason = check_audit(data, WHEN)
+            self.assertIsNone(reason)
+            packets.append(msg)
+        self.assertEqual([p["kind"] for p in packets], ["heartbeat", "gesture", "gesture", "gesture"])
+        self.assertEqual([p["command"] for p in packets[1:]], ["POINT", "HANDS_UP", "STOP"])
+        self.assertEqual([p["seq"] for p in packets], list(range(4)))
 
     def test_inspect_combined_gestures_without_udp(self):
         from commands import inspect

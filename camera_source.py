@@ -173,6 +173,7 @@ def open_g1_sdk_local(args):
 # Local anonymous pipe framing, never exposed on the robot network.
 HEADER = struct.Struct("!4sIII")
 MAGIC = b"G1IM"
+SDK_FRAME_REQUEST = b"R"
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 
 
@@ -226,7 +227,12 @@ class PipeCameraSource:
                 if env.get("LD_LIBRARY_PATH"):
                     native.append(env["LD_LIBRARY_PATH"])
                 env["LD_LIBRARY_PATH"] = ":".join(native)
-        self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0, env=env)
+        self.pull = backend == "g1-sdk"
+        # Native snapshots are requested on demand; no prefetch from the
+        # camera worker while perception is busy. TeleImager is unchanged.
+        self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                        stdin=subprocess.PIPE if self.pull else None,
+                                        bufsize=0, env=env)
         self.timeout = args.camera_timeout
         self.startup_timeout = args.camera_startup_timeout
         self.first = True
@@ -237,6 +243,12 @@ class PipeCameraSource:
         if self.closed:
             raise RuntimeError("Camera worker is closed")
         timeout = self.startup_timeout if self.first else self.timeout
+        if self.pull:
+            try:
+                if self.process.stdin.write(SDK_FRAME_REQUEST) != len(SDK_FRAME_REQUEST):
+                    raise RuntimeError("Incomplete camera request")
+            except (BrokenPipeError, OSError) as error:
+                raise RuntimeError("Native camera worker exited; inspect its error above.") from error
         width, height, data = read_image_bytes(self.process.stdout.fileno(), timeout)
         self.first = False
         return np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3).copy()
@@ -254,4 +266,8 @@ class PipeCameraSource:
                     self.process.kill()
                     self.process.wait()
         finally:
-            self.process.stdout.close()
+            try:
+                if self.pull:
+                    self.process.stdin.close()
+            finally:
+                self.process.stdout.close()

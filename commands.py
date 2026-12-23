@@ -214,16 +214,28 @@ def prepare_gesture(command, side, hand_y, confidence, audit=False):
     return command, side, round(max(0.0, min(1.0, hand_y)), 3), confidence
 
 
+# Native camera commissioning: only the already tested right-hand-up
+# and both-hands-up gestures are offered. STOP is never filtered here.
+NATIVE_AUDIT_COMMANDS = {("POINT", "RIGHT"), ("HANDS_UP", "BOTH")}
+
+
+def native_audit_allowed(command, side):
+    return command == "STOP" or (command, side) in NATIVE_AUDIT_COMMANDS
+
+
 def send(camera_args=None, audit=False):
-    if getattr(camera_args, "camera", None) == "g1-sdk":
-        raise RuntimeError("g1-sdk is recognition-only until separately commissioned; use inspect")
+    native = getattr(camera_args, "camera", None) == "g1-sdk"
+    if native and not audit:
+        raise RuntimeError("g1-sdk is only available for local inspection and supervised audit")
     from gestures import camera_hands, classify, load_classifier, show
 
     model = load_classifier()
     interpreter, last = Interpreter(), "-"
     session = uuid.uuid4().hex
     seq = 0
-    print(f"Mode: {'AUDIT (no motion)' if audit else 'SIMULATION'}; UDP {ADDRESS}", flush=True)
+    print(f"Mode: {'AUDIT (candidate packets; not direct motion)' if audit else 'SIMULATION'}; UDP {ADDRESS}", flush=True)
+    if native:
+        print("NATIVE AUDIT: POINT RIGHT, HANDS_UP BOTH and STOP only; operator approval still required.", flush=True)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         frames = camera_hands(camera_args)
         try:
@@ -235,6 +247,10 @@ def send(camera_args=None, audit=False):
                     sock.sendto(audit_packet(session, seq, time.time()), ADDRESS)
                     seq += 1
                 for command, side, hand_y, confidence in interpreter.update(hands, time.monotonic()):
+                    if native and not native_audit_allowed(command, side):
+                        last = f"{side} {command} ignored (native audit allowlist)"
+                        print(last, flush=True)
+                        continue
                     gesture = prepare_gesture(command, side, hand_y, confidence, audit)
                     if gesture is None:
                         last = f"{side} {command} ignored (wrist outside frame)"
@@ -386,7 +402,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("send", "audit"):
-        add_camera_arguments(sub.add_parser(name))
+        add_camera_arguments(sub.add_parser(name), allow_sdk=(name == "audit"))
     add_camera_arguments(sub.add_parser("inspect", help="Interpret gestures locally; no UDP"),
                          allow_sdk=True)
     sub.add_parser("receive")

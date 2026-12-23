@@ -5,7 +5,7 @@ import os
 import sys
 
 from camera_source import (add_camera_arguments, open_g1_local, open_g1_sdk_local,
-                           HEADER, MAGIC, MAX_IMAGE_BYTES)
+                           HEADER, MAGIC, MAX_IMAGE_BYTES, SDK_FRAME_REQUEST)
 
 
 def main():
@@ -25,6 +25,12 @@ def main():
             source = (open_g1_sdk_local(args) if args.camera == "g1-sdk"
                       else open_g1_local(args))
             while True:
+                if args.camera == "g1-sdk":
+                    request = sys.stdin.buffer.read(1)
+                    if not request:
+                        return 0
+                    if request != SDK_FRAME_REQUEST:
+                        raise RuntimeError("Invalid native camera frame request")
                 frame = source.read()
                 height, width = frame.shape[:2]
                 data = frame.tobytes()
