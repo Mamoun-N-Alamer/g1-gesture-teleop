@@ -254,13 +254,13 @@ class G1:
         return self.data.qpos[2] < 0.45
 
 
-def run():
+def run(address=ADDRESS, packet_check=check, dispatch=None):
     robot = G1()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.bind(ADDRESS)
+        sock.bind(address)
     except OSError as error:
-        sys.exit(f"Port {ADDRESS[1]} is busy ({error}). Close other receivers or simulators.")
+        sys.exit(f"Port {address[1]} is busy ({error}). Close other receivers or simulators.")
     sock.setblocking(False)
     dt = robot.model.opt.timestep
     with mujoco.viewer.launch_passive(robot.model, robot.data) as viewer:
@@ -274,10 +274,13 @@ def run():
                     data = sock.recv(1024)
                 except BlockingIOError:
                     break
-                message, reason = check(data, time.time())
+                message, reason = packet_check(data, time.time())
                 if message:
                     print(message["command"], message["hand"], flush=True)
-                    robot.command(**message)
+                    if dispatch is None:
+                        robot.command(**message)
+                    else:
+                        dispatch(robot, message)
                 else:
                     print("rejected:", reason, flush=True)
             while behind >= dt:
