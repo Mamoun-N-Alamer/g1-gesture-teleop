@@ -69,10 +69,11 @@ def classify(model, vector):
     return (label if confidence >= needed else "OTHER"), confidence
 
 
-def load_classifier():
-    if not CLASSIFIER.exists():
+def load_classifier(path=CLASSIFIER):
+    path = Path(path)
+    if not path.exists():
         sys.exit("No classifier yet. Run 'python gestures.py train' first.")
-    return joblib.load(CLASSIFIER)
+    return joblib.load(path)
 
 
 def camera_hands(camera_args=None):
@@ -191,7 +192,7 @@ def train():
 
 
 def run(camera_args=None):
-    model = load_classifier()
+    model = load_classifier(getattr(camera_args, 'model', CLASSIFIER))
     for frame, hands in camera_hands(camera_args):
         for line, hand in enumerate(hands, 1):
             label, confidence = classify(model, hand["vector"])
@@ -217,6 +218,8 @@ if __name__ == "__main__":
     collect_parser = sub.add_parser("collect")
     collect_parser.add_argument("label", type=str.upper, choices=LABELS)
     run_parser = sub.add_parser("run", help="Show classifications; no UDP or motion")
+    run_parser.add_argument("--model", type=Path, default=CLASSIFIER,
+                            help="Trusted experimental classifier for read-only preview; does not affect commands.py")
     add_camera_arguments(run_parser, allow_sdk=True)
     args = parser.parse_args()
     try:

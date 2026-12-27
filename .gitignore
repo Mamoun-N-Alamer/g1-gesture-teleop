@@ -1,2 +1,5 @@
 .venv/
 __pycache__/
+
+# Public dataset archives, derived feature arrays and experimental models stay local
+dataset_experiments/
