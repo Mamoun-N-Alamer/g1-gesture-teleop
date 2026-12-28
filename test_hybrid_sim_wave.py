@@ -3,7 +3,7 @@ import json
 import socket
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import time
 
 import hybrid_sim_wave as wire
@@ -58,6 +58,39 @@ class WaveProtocolTests(unittest.TestCase):
         self.assertEqual(receiver.handle(robot,sock,PEER,wire.packet(SID,3,.96,10.)),"started")
         self.assertEqual(len(robot.calls),2)
         self.assertEqual(wire.read_ack(sock.messages[-1][0],SID)["status"],"started")
+
+    def test_simulator_run_routes_udp_and_ack(self):
+        # Exercise the real run() entry point without opening a graphical viewer.
+        # MuJoCo is required for this integration test, but no scene is loaded.
+        try:
+            import simulate
+        except ModuleNotFoundError as exc:
+            if exc.name == "mujoco":
+                self.skipTest("MuJoCo not installed")
+            raise
+        robot = FakeRobot()
+        robot.model = SimpleNamespace(opt=SimpleNamespace(timestep=.01))
+        robot.step = lambda: None
+        robot.fallen = lambda: False
+        receiver = wire.WaveReceiver()
+        viewer = MagicMock()
+        viewer.__enter__.return_value = viewer
+        viewer.is_running.side_effect = [True, False]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(1.)
+            def launch(*args):
+                client.sendto(wire.packet(SID, 1, .99, time.monotonic()),
+                              listener.getsockname())
+                return viewer
+            with patch.object(simulate, "G1", return_value=robot), \
+                 patch.object(simulate.socket, "socket", return_value=listener), \
+                 patch.object(simulate.mujoco.viewer, "launch_passive", side_effect=launch):
+                simulate.run(address=("127.0.0.1", 0),
+                             packet_handler=receiver.handle)
+            reply, _ = client.recvfrom(1024)
+        self.assertEqual(wire.read_ack(reply, SID)["status"], "started")
+        self.assertEqual(robot.calls, [("WAVE", "RIGHT", .35)])
 
     def test_real_loopback_socket_ack(self):
         # Bind an ephemeral test port, not the actual simulator's port.
