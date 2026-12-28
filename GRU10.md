@@ -204,3 +204,11 @@ the tracker must be checked independently. These clips are diagnostic
 smoke tests only; none was used for GRU training, and these are not
 classification accuracy measurements. No laptop or G1 live camera was
 tested in the execution environment.
+
+## Automatic Zenodo importer
+
+Use [ZENODO_GRU10.md](ZENODO_GRU10.md) for the dedicated importer based on
+the actual uploaded dataset documentation and complete timing CSV. It reads
+the original ZIP one video at a time, caches real 10 Hz landmarks, and uses
+participant-disjoint splits. The manual interval importer remains available
+for arbitrary user-provided videos.

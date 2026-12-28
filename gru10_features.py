@@ -8,7 +8,9 @@ import numpy as np
 FPS = 10
 FRAMES = 20
 SCHEMA = "g1_gru10_xy_z_v1"
-CLASSES = ("neutral", "wave", "clap", "hands_up", "swipe_up")
+CAPTURE_CLASSES = ("neutral", "wave", "clap", "hands_up", "swipe_up")
+ZENODO_CLASSES = tuple(f"zenodo_{i:02}" for i in range(1, 28))
+CLASSES = CAPTURE_CLASSES + ZENODO_CLASSES
 SDK = {"wave": (26, "high wave"), "clap": (17, "clap"),
        "hands_up": (15, "hands up"), "swipe_up": (23, "right hand up")}
 SHAPE = (FRAMES, 2, 21, 3)

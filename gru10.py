@@ -10,7 +10,7 @@ import numpy as np
 from mediapipe.tasks.python import vision
 from hagrid33 import detector, rgb_image, get_hands
 from camera_source import add_camera_arguments, open_source
-from gru10_features import (CLASSES, FPS, FRAMES, SDK, Timeline, pack_hands,
+from gru10_features import (CAPTURE_CLASSES, ZENODO_CLASSES, FPS, FRAMES, SDK, Timeline, pack_hands,
                             motion_stats, NumpyGRU, observed, save_clip)
 
 HERE = Path(__file__).resolve().parent
@@ -104,8 +104,23 @@ def display(frame, hands, lines):
     return np.vstack((header,out))
 
 
+def preview_mapping(values):
+    """Explicitly selected single-hand SDK candidates; never map by default."""
+    mapping = {}
+    for value in values:
+        number, sep, label = value.partition("=")
+        if not sep or not number.isdecimal() or label not in ("wave", "swipe_up"):
+            raise ValueError("mapping format: CLASS=wave or CLASS=swipe_up")
+        native = f"zenodo_{int(number):02}"
+        if native not in ZENODO_CLASSES or native in mapping:
+            raise ValueError("invalid or duplicate native class mapping")
+        mapping[native] = label
+    return mapping
+
+
 def run_camera(args):
     mode = args.mode
+    mapping = preview_mapping(args.map_zenodo) if mode == "preview" else {}
     model = NumpyGRU(args.model) if mode == "preview" else None
     static = None
     if mode == "preview" and args.show_static:
@@ -180,6 +195,7 @@ def run_camera(args):
                         ranked = np.argsort(p)[::-1]
                         top = "  ".join(f"{model.classes[i]} {p[i]:.0%}" for i in ranked[:3])
                         label = model.classes[ranked[0]]
+                        label = mapping.get(label,label)
                         required = 2 if label in ("clap","hands_up") else 1
                         tracked = np.count_nonzero(observed(raw).sum(axis=1)>=required)
                         if label in SDK and p[ranked[0]] >= args.threshold and tracked >= 14:
@@ -211,7 +227,7 @@ def main():
         q = sp.add_parser(name)
         add_camera_arguments(q, allow_sdk=True)
         if name == "capture":
-            q.add_argument("--label",choices=CLASSES,required=True)
+            q.add_argument("--label",choices=CAPTURE_CLASSES,required=True)
             q.add_argument("--group",required=True,help="Pseudonymous participant/session ID")
             q.add_argument("--count",type=int,default=20)
             q.add_argument("--data",type=Path,default=DATA)
@@ -219,6 +235,8 @@ def main():
             q.add_argument("--model",type=Path,default=MODEL)
             q.add_argument("--threshold",type=float,default=.8)
             q.add_argument("--show-static",action="store_true")
+            q.add_argument("--map-zenodo",action="append",default=[],
+                           help="Explicit reviewed native ID=wave or ID=swipe_up, preview only")
     q = sp.add_parser("import-video")
     q.add_argument("--manifest",type=Path,required=True)
     q.add_argument("--data",type=Path,default=DATA)

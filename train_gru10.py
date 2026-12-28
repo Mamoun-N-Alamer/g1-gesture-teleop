@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
-from gru10_features import FEATURES, FRAMES, SCHEMA, features, read_clip, NumpyGRU
+from gru10_features import FEATURES, FRAMES, SCHEMA, SDK, features, read_clip, NumpyGRU
 
 DEFAULT = Path(__file__).resolve().parent / "dataset_experiments/gru10"
 
@@ -66,11 +66,13 @@ def metrics(y,p,classes,threshold):
     accepted=(p.max(axis=1)>=threshold)&(pred!=neutral)
     neg=y==neutral
     pos=~neg
+    direct=[i for i,c in enumerate(classes) if c in SDK]
     return {"accuracy":float((pred==y).mean()),"macro_recall":float(recall.mean()),
             "per_class_recall":dict(zip(classes,recall.tolist())),
             "confusion_matrix":cm.tolist(),
-            "neutral_false_candidate_rate":float(accepted[neg].mean()),
-            "correct_motion_candidate_rate":float((accepted[pos]&(pred[pos]==y[pos])).mean()),
+            "neutral_false_motion_prediction_rate":float(accepted[neg].mean()),
+            "correct_motion_prediction_rate":float((accepted[pos]&(pred[pos]==y[pos])).mean()),
+            "neutral_false_direct_sdk_candidate_rate":float((accepted[neg]&np.isin(pred[neg],direct)).mean()) if direct else None,
             "threshold":threshold}
 
 
