@@ -48,6 +48,7 @@ MIN_DIFF = 0.10       # skip frames nearly identical to the last saved one
 STAGE_PAUSE = 2.0     # seconds to change pose; nothing is recorded
 from protocol import MIN_PROBA, SOFT_PROBA
 from camera_source import add_camera_arguments, open_source
+from static_mlp_adapter import MODEL as MLP_MODEL, NumpyMLP, classify_mlp, load_mlp, unmirror_landmarks
 
 
 def features(hand, side, width, height):
@@ -60,8 +61,16 @@ def features(hand, side, width, height):
     return points.flatten()
 
 
-def classify(model, vector):
-    """Return (label, confidence). Unsure answers become OTHER."""
+def classify(model, sample):
+    """Return the existing (label, confidence) contract for either classifier.
+
+    The deployed MLP consumes the original, unmirrored normalized x/y
+    landmarks. The old 63-D vector remains available for legacy training.
+    """
+    if isinstance(model, NumpyMLP):
+        xy = sample.get("mlp_xy") if isinstance(sample, dict) else sample
+        return classify_mlp(model, xy)
+    vector = sample["vector"] if isinstance(sample, dict) else sample
     proba = model.predict_proba([vector])[0]
     best = proba.argmax()
     label, confidence = str(model.classes_[best]), float(proba[best])
@@ -70,9 +79,10 @@ def classify(model, vector):
 
 
 def load_classifier():
-    if not CLASSIFIER.exists():
-        sys.exit("No classifier yet. Run 'python gestures.py train' first.")
-    return joblib.load(CLASSIFIER)
+    if not MLP_MODEL.exists():
+        sys.exit(f"Missing deployed MLP: {MLP_MODEL}. Restore the model from this branch.")
+    print("Static classifier: HaGRID33 MLP (existing gesture-training command mapping)", flush=True)
+    return load_mlp(MLP_MODEL)
 
 
 def camera_hands(camera_args=None):
@@ -115,6 +125,7 @@ def camera_hands(camera_args=None):
                     hands.append({
                         "side": side,
                         "vector": features(hand, raw, width, height),
+                        "mlp_xy": unmirror_landmarks(hand),
                         "wrist_x": float(hand[0].x),
                         "wrist_y": float(hand[0].y),
                         "wrist_px": wrist_px,
@@ -194,7 +205,7 @@ def run(camera_args=None):
     model = load_classifier()
     for frame, hands in camera_hands(camera_args):
         for line, hand in enumerate(hands, 1):
-            label, confidence = classify(model, hand["vector"])
+            label, confidence = classify(model, hand)
             show(frame, f"{hand['side']}: {label} {confidence:.2f}", line)
 
 

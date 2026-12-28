@@ -1,0 +1,17 @@
+Experimental HaGRIDv2 recognition-only MLP, 33 gestures + no_gesture.
+Source annotations: https://github.com/hukenovs/hagrid
+Official archive: https://rndml-team-cv.obs.ru-moscow-1.hc.sbercloud.ru/datasets/hagrid_v2/annotations_with_landmarks/annotations.zip
+HaGRIDv2: 1M Images for Static and Dynamic Hand Gesture Recognition
+Anton Nuzhdin, Alexander Nagaev, Alexander Sautin, Alexander Kapitanov,
+Karina Kvanchiani (arXiv:2412.01508).
+Image validation: https://huggingface.co/datasets/testdummyvt/hagRIDv2_512px_10GB
+Upstream license: https://github.com/hukenovs/hagrid/blob/master/license/en_us.pdf
+See included upstream license. No raw dataset images or extracted landmark
+records are included. Numeric model parameters and aggregate metrics only.
+For recognition-only testing; not approved for physical robot control.
+
+Deployment: unchanged numeric weights from the earlier HaGRID33 package.
+The model is distributed subject to the included HaGRID upstream license
+(Public license with attribution and conditions reserved), to the extent
+applicable. The repository's original source code and safety/audit
+procedures are not superseded by this notice.

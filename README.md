@@ -36,7 +36,19 @@ bash scripts/setup.sh
 
 Note from `requirements.txt`: `mediapipe` bundles its own OpenCV—do not install `opencv-python` alongside it.
 
-## Train the classifier
+## Static MLP deployment
+
+This branch defaults to the existing trained HaGRID33 numeric MLP bundled
+under `dataset_experiments/hagrid33_model/`. No training or new dependency
+is necessary. The original gesture meanings, interpreter, debounce rules,
+two-hand combinations, camera paths, simulation, and audit/approval
+restrictions remain unchanged. See [MLP deployment notes](MLP_DEPLOYMENT.md).
+
+The original data collection and random-forest training commands remain
+available below; their output is not the default inference model in this
+MLP deployment branch.
+
+## Train the legacy classifier
 
 Skip this if the repository already contains `static_gestures.joblib`.
 
@@ -53,7 +65,7 @@ done
 python gestures.py train
 ```
 
-Each recording takes 150 frames in five guided stages. `OTHER` teaches the classifier when to do nothing, so vary it a lot—but do not include closed fists, since `FIST` is its own class. Check your results with `python gestures.py run`, which sends nothing.
+Each recording takes 150 frames in five guided stages. `OTHER` teaches the classifier when to do nothing, so vary it a lot—but do not include closed fists, since `FIST` is its own class. On the original gesture-training branch, check those legacy results with `python gestures.py run`. On this deployment branch, that command previews the bundled MLP and sends nothing.
 
 ## Run
 
@@ -91,7 +103,7 @@ G1 camera: isolated camera worker -> local pipe -> perception environment
 
 | File | Job |
 | --- | --- |
-| `gestures.py` | MediaPipe finds 21 points per hand. They become 63 numbers that ignore position, size and left or right. A random forest labels them (`STOP`, `POINT`, `LIKE`, `SALUTE`, `PEACE`, `FIST`, `OTHER`). |
+| `gestures.py` | MediaPipe finds 21 points per hand. The deployed HaGRID33 MLP consumes normalized x/y landmarks and maps to the same original labels (`STOP`, `POINT`, `LIKE`, `SALUTE`, `PEACE`, `FIST`, `OTHER`); the legacy 63-number features are retained for data collection/training. |
 | `wave_detector.py` | Detects waving from the wrist's sideways movement. |
 | `commands.py` | Debounces single-hand gestures, adds geometric two-hand rules (`HEART`, `HUG`) and `DOUBLE_PEACE`, maps `PEACE`→`CLAP` and `FIST`→`HANDS_UP`, and emits UDP packets. `protocol.py` handles validation independently. |
 | `extra_motions.py` | Pre-solves `CLAP`, `HANDS_UP`, `HEART` and `HUG` arm poses with damped least-squares IK and provides smooth trajectories. |

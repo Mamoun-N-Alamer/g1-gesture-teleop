@@ -241,7 +241,7 @@ def send(camera_args=None, audit=False):
         try:
             for frame, hands in frames:
                 for hand in hands:
-                    hand["label"], hand["confidence"] = classify(model, hand["vector"])
+                    hand["label"], hand["confidence"] = classify(model, hand)
                 # Heartbeats are tied to distinct, successfully processed frames.
                 if audit:
                     sock.sendto(audit_packet(session, seq, time.time()), ADDRESS)
@@ -292,7 +292,7 @@ def inspect(camera_args=None):
     try:
         for frame, hands in frames:
             for line, hand in enumerate(hands, 1):
-                hand["label"], hand["confidence"] = classify(model, hand["vector"])
+                hand["label"], hand["confidence"] = classify(model, hand)
                 show(frame, f"{hand['side']}: {hand['label']} {hand['confidence']:.2f}", line)
             for command, side, hand_y, confidence in interpreter.update(hands, time.monotonic()):
                 gesture = prepare_gesture(command, side, hand_y, confidence, audit=True)
