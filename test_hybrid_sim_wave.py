@@ -20,7 +20,11 @@ class FakeRobot:
         self.calls=[]
     def command(self,name,side,y):
         self.calls.append((name,side,y))
-        self.motions[side]={"name":name,"side":side,"start":self.data.time,
+        if name=="STOP":
+            self.motions.clear()
+            return
+        slot=side if name in ("POINT","WAVE") else "BODY"
+        self.motions[slot]={"name":name,"side":side,"start":self.data.time,
                             "end":self.data.time+3.4}
 
 
@@ -58,6 +62,64 @@ class WaveProtocolTests(unittest.TestCase):
         self.assertEqual(receiver.handle(robot,sock,PEER,wire.packet(SID,3,.96,10.)),"started")
         self.assertEqual(len(robot.calls),2)
         self.assertEqual(wire.read_ack(sock.messages[-1][0],SID)["status"],"started")
+
+    def test_static_allowlist_and_sim_release(self):
+        receiver=wire.WaveReceiver(clock=lambda:10.,include_static=True)
+        robot=FakeRobot();sock=Sink()
+        seq=0
+        for action,(name,side) in wire.STATIC_MOTIONS.items():
+            if action==99:
+                continue
+            seq+=1
+            data=wire.packet(SID,seq,.95,10.,action,"MLP","static")
+            self.assertIsNone(wire.validate(data,PEER,10.)[0])
+            self.assertEqual(receiver.handle(robot,sock,PEER,data),"started")
+            self.assertEqual(robot.calls[-1],(name,side,.35))
+            robot.data.time+=4.
+        def send(action,source="MLP",label="static",confidence=.95):
+            nonlocal seq
+            seq+=1
+            return receiver.handle(robot,sock,PEER,wire.packet(SID,seq,confidence,10.,action,source,label))
+        self.assertEqual(send(23),"started")
+        self.assertEqual(send(17),"busy")
+        self.assertEqual(send(99),"started")
+        self.assertFalse(robot.motions)
+        n=len(robot.calls)
+        for action in (11,12,13,18,21,22,24,25,26,27):
+            self.assertIsNone(send(action))
+        self.assertIsNone(send(23,"GRU","zenodo_01"))
+        self.assertIsNone(send(23,confidence=.79))
+        self.assertEqual(len(robot.calls),n)
+
+    def test_confirmed_static_gate_to_udp_and_ack(self):
+        from hybrid_gru10_logic import HybridGate
+        from sdk_gesture_profile import Candidate
+        from test_gru10 import fixture
+        gate=HybridGate()
+        event=None
+        for frame in range(5):
+            decision=gate.step(frame*.1,fixture(),1,Candidate(17,.96),"neutral",.99,.8,{})
+            if decision.event:
+                event=decision.event
+        self.assertIsNotNone(event)
+        self.assertEqual(event.action_id,17)
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as listener:
+            listener.bind(("127.0.0.1",0))
+            listener.settimeout(1.)
+            with patch.object(wire,"ADDRESS",listener.getsockname()):
+                sender=wire.WaveSender(include_static=True)
+                try:
+                    self.assertTrue(sender.send_event(event))
+                    data,peer=listener.recvfrom(1024)
+                    robot=FakeRobot()
+                    receiver=wire.WaveReceiver(include_static=True)
+                    self.assertEqual(receiver.handle(robot,listener,peer,data),"started")
+                    sender.poll()
+                    self.assertFalse(sender.pending)
+                    self.assertIn("started",sender.status)
+                    self.assertEqual(robot.calls,[("CLAP","BOTH",.35)])
+                finally:
+                    sender.close()
 
     def test_simulator_run_routes_udp_and_ack(self):
         # Exercise the real run() entry point without opening a graphical viewer.
