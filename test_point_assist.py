@@ -2,7 +2,7 @@
 import unittest
 import numpy as np
 
-from point_assist import upright_index,resolve_point
+from point_assist import upright_index,resolve_point,point_resolution
 from hybrid_gru10_logic import HybridGate
 from test_gru10 import fixture
 
@@ -44,6 +44,39 @@ class PointAssistTests(unittest.TestCase):
         self.assertFalse(upright_index(bent,W,H))
         missing=POINT.copy();missing[8]=np.nan
         self.assertFalse(upright_index(missing,W,H))
+
+    def test_mirror_point_with_face_context(self):
+        # Model scores are controlled fixtures, not measured recognition accuracy.
+        result,status=point_resolution([POINT],"mute",.98,.8,W,H,FACE,("one",.99))
+        self.assertEqual(result.action_id,23)
+        self.assertEqual(result.confidence,.99)
+        self.assertIn("reflected",status)
+        for faces in ([(350,170,160,160)],FACE+[(490,100,80,80)]):
+            self.assertIsNone(resolve_point([POINT],"mute",.98,.8,W,H,faces,("point",.99)))
+        # Real-world projected geometry can be noisy or foreshortened.
+        uncertain=POINT.copy()
+        uncertain[8]=uncertain[6]
+        self.assertFalse(upright_index(uncertain,W,H))
+        self.assertEqual(resolve_point([uncertain],"mute",.98,.8,W,H,FACE,("point",.99)).action_id,23)
+
+    def test_missing_face_needs_strong_mirror_and_index(self):
+        p=resolve_point([POINT],"mute",.98,.8,W,H,[],("one",.99))
+        self.assertEqual(p.action_id,23)
+        self.assertEqual(p.confidence,.99)
+        for r in (("point",.89),("mute",.99),("peace",.99),None):
+            self.assertIsNone(resolve_point([POINT],"mute",.98,.8,W,H,[],r))
+        peace=POINT.copy()
+        peace[9:13]=np.array([[437,355],[442,313],[444,270],[446,240]])/[W,H]
+        self.assertIsNone(resolve_point([peace],"mute",.98,.8,W,H,[],("point",.99)))
+
+    def test_handedness_symmetric_mirror_candidate(self):
+        from hagrid33_features import mirror
+        mirrored=mirror([POINT])[0]
+        for points,faces in ((POINT,FACE),(mirrored,[(W-340,170,160,160)])):
+            p=resolve_point([points],"mute",.98,.8,W,H,faces,("one",.99))
+            self.assertEqual(p.action_id,23)
+        # No remap for any other original class even if mirror predicted one.
+        self.assertIsNone(resolve_point([POINT],"peace",.98,.8,W,H,FACE,("one",.99)))
 
     def test_assisted_candidate_still_requires_static_hold(self):
         c=resolve_point([POINT],"mute",.98,.8,W,H,FACE)

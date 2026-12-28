@@ -56,18 +56,24 @@ after the recognizer has re-armed; it is not an emergency stop.
 ### Raised index confused with mute
 
 The static MLP uses hand landmarks; a one-finger "shh" pose and pointing up
-can look nearly identical without face context. In combined simulation mode
-only, a confident MLP mute result may become an ID 23 POINT candidate if a
-single clearly raised, straight index is isolated from the other fingers
-and the hand is clearly separated from one detected frontal face. Keep your
-face visible and raise the finger beside it, away from the mouth. If the
-face is missing, close, or ambiguous, there is no override. Normal MLP
-one/point predictions work as before. The original MLP label and score
-remain visible; the contextual candidate uses that score for gating, not
-as a calibrated probability of point. The assist still requires the usual
-static hold and neutral re-arm. No camera images or face landmarks are
-stored; the OpenCV local cascade is used only for ambiguous simulation
-frames. Use `--no-point-assist` to disable the check.
+can look nearly identical without face context, and left/right model scores
+can differ. In combined simulation mode only, a confident MLP mute result
+gets a second inference on horizontally reflected landmarks. If reflection
+predicts one/point above the static threshold and the hand is well separated
+from a detected face, the reflected point score gates ID 23. A clear raised
+index away from a face can also assist when both inferences say mute; the
+raw mute score in that case is not a calibrated probability of pointing.
+If no face is detected, only strong reflected one/point (at least 90%) plus
+plausible one-index geometry can assist. This fallback may confuse an
+occluded shushing pose with pointing, so it is simulation-only. A detected
+nearby face or multiple faces always veto the assist.
+
+Keep your face visible and raise the finger beside it, away from the mouth.
+Normal MLP one/point predictions work as before. The preview displays
+`Static resolved: point` when assisted, as well as the raw MLP label and
+the reflected result. The usual static hold and neutral re-arm still apply.
+No camera images or face landmarks are stored. Use `--no-point-assist` to
+disable the check.
 
 All other SDK candidates are still recognized but unavailable for dispatch.
 The preview displays `NO SIM MOTION` for unsupported static candidates.

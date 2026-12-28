@@ -1,10 +1,10 @@
 """Simulation-only disambiguation of MLP mute vs upright index (no training).
 
 A hand-only model cannot reliably distinguish pointing up from shushing.
-Require an isolated straight index and one visible frontal face, with the
-hand clearly separated from that face. Never override another MLP class.
-The classifier's mute score remains the original score, not a calibrated
-probability of pointing. No images or face data are stored.
+Use reflected inference for the ambiguous mute class only, plus local
+face proximity and one-index geometry. Never override another MLP class.
+When geometry alone assists, the mute score is not a point probability.
+No images or face data are stored.
 """
 import math
 
@@ -12,7 +12,7 @@ import numpy as np
 from sdk_gesture_profile import Candidate
 
 
-def upright_index(points, width, height):
+def upright_index(points, width, height, relaxed=False):
     """Conservative, scale-independent 2D evidence for one raised index."""
     p=np.asarray(points,dtype=float)
     if (p.shape!=(21,2) or not np.isfinite(p).all() or
@@ -26,20 +26,20 @@ def upright_index(points, width, height):
     vector=index[-1]-index[0]
     extent=float(np.linalg.norm(vector))
     path=float(np.linalg.norm(np.diff(index,axis=0),axis=1).sum())
-    if extent<.65*palm or path<=0 or extent/path<.94:
+    if extent<(.50 if relaxed else .65)*palm or path<=0 or extent/path<(.88 if relaxed else .94):
         return False
     unit=vector/extent
-    if -unit[1]<.75:  # the "one" pose, not arbitrary sideways pointing
+    if -unit[1]<(.55 if relaxed else .75):  # the "one" pose, not arbitrary sideways pointing
         return False
     # Even knuckles of the folded fingers must be well below the raised tip.
-    other=p[[4,9,10,11,12,13,14,15,16,17,18,19,20]]
+    other=p[[4,12,16,20] if relaxed else [4,9,10,11,12,13,14,15,16,17,18,19,20]]
     clearance=float(np.min((index[-1]-other)@unit))
-    if clearance<.20*palm:
+    if clearance<(.12 if relaxed else .20)*palm:
         return False
     # Reject two extended fingers even if the index is much longer.
     for base in (9,13,17):
         reach=float((p[base+3]-p[base])@unit)
-        if reach>.65*extent:
+        if reach>(.78 if relaxed else .65)*extent:
             return False
     return True
 
@@ -59,16 +59,38 @@ def away_from_face(points, width, height, faces):
     return distance>=.18*max(w,h)
 
 
-def resolve_point(hands, label, confidence, threshold, width, height, faces):
-    """Return an assisted ID 23 candidate only for a confident ambiguous mute."""
+def point_resolution(hands,label,confidence,threshold,width,height,faces,reflected=None):
+    """Resolve only a confident single-hand mute result. Never change the raw MLP.
+
+    If reflected inference supports ONE/POINT, a visible distant face lets us
+    use that model score without a brittle geometry veto. If face detection
+    returns no boxes, require stronger reflected evidence and plausible index
+    geometry; this is permitted only by the simulation caller. Near or multiple
+    detected faces always veto the assist. Geometry-only requires a distant face.
+    """
     if (label!="mute" or len(hands)!=1 or not math.isfinite(confidence)
         or not threshold<=confidence<=1):
-        return None
-    if not upright_index(hands[0],width,height):
-        return None
-    if not away_from_face(hands[0],width,height,faces):
-        return None
-    return Candidate(23,float(confidence))
+        return None,""
+    rlabel,rscore=reflected if reflected is not None else ("",0.)
+    mirror_point=(rlabel in ("one","point") and math.isfinite(rscore) and threshold<=rscore<=1)
+    boxes=np.asarray(faces,dtype=float)
+    if boxes.size==0:
+        if (mirror_point and rscore>=max(.90,threshold) and
+                upright_index(hands[0],width,height,relaxed=True)):
+            return Candidate(23,float(rscore)),"Point assist: mirror + index (no face)"
+        return None,"Point assist: no face; need strong mirror + index"
+    if not away_from_face(hands[0],width,height,boxes):
+        return None,"Point assist: face too close or multiple faces"
+    if mirror_point:
+        return Candidate(23,float(rscore)),"Point assist: reflected MLP point/one"
+    if upright_index(hands[0],width,height,relaxed=True):
+        return Candidate(23,float(confidence)),"Point assist: raised index (mute score)"
+    return None,"Point assist: index shape unclear; mirror not point"
+
+
+def resolve_point(hands,label,confidence,threshold,width,height,faces,reflected=None):
+    """Candidate-only interface for unit tests and callers."""
+    return point_resolution(hands,label,confidence,threshold,width,height,faces,reflected)[0]
 
 
 class PointAssist:
@@ -91,14 +113,13 @@ class PointAssist:
                 except cv2.error:
                     continue
 
-    def assist(self, frame, hands, label, confidence, threshold):
+    def assist(self, frame, hands, label, confidence, threshold, reflected=None):
         if label!="mute" or len(hands)!=1 or confidence<threshold:
             return None,""
         h,w=frame.shape[:2]
-        if not upright_index(hands[0],w,h):
-            return None,"Point assist: index shape unclear"
         if self.detector.empty():
-            return None,"Point assist: face cascade unavailable"
+            candidate,status=point_resolution(hands,label,confidence,threshold,w,h,[],reflected)
+            return candidate,status if candidate is not None else "Point assist: face cascade unavailable; mirror not accepted"
         cv=self.cv
         # Use only the current sampled frame (no stale face boxes).
         scale=min(1.,480./w)
@@ -107,10 +128,8 @@ class PointAssist:
         try:
             boxes=self.detector.detectMultiScale(gray,scaleFactor=1.1,minNeighbors=5,minSize=(35,35))
         except cv.error:
-            return None,"Point assist: face detection unavailable"
+            candidate,status=point_resolution(hands,label,confidence,threshold,w,h,[],reflected)
+            return candidate,status if candidate is not None else "Point assist: face detection unavailable; mirror not accepted"
         faces=np.asarray(boxes,dtype=float).reshape(-1,4)
         faces=faces/np.array([small.shape[1]/w,small.shape[0]/h]*2)
-        candidate=resolve_point(hands,label,confidence,threshold,w,h,faces)
-        if candidate is not None:
-            return candidate,"Point assist: raised index away from face (mute score)"
-        return None,"Point assist: face missing, multiple or too close"
+        return point_resolution(hands,label,confidence,threshold,w,h,faces,reflected)

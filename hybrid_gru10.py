@@ -13,7 +13,7 @@ from mediapipe.tasks.python import vision
 
 from camera_source import add_camera_arguments,open_source
 from hagrid33 import MODEL as STATIC_MODEL,detector,load_bundle,predict
-from hagrid33_features import valid_points
+from hagrid33_features import valid_points,mirror
 from gru10_features import CLASSES, FRAMES, Timeline, NumpyGRU, observed
 from gru10 import detect, display, preview_mapping
 from sdk_gesture_profile import candidate_for_frame
@@ -102,8 +102,11 @@ def run(args):
                                  [predict(static,[h],args.static_threshold) for h in hands])
                     choice=candidate_for_frame(hands,(slabel,sprob),individuals,args.static_threshold)
                     assist_status=""
-                    if assist is not None:
-                        corrected,assist_status=assist.assist(frame,hands,slabel,sprob,args.static_threshold)
+                    reflected=None
+                    corrected=None
+                    if assist is not None and slabel=="mute" and len(hands)==1:
+                        reflected=predict(static,mirror(hands),args.static_threshold)
+                        corrected,assist_status=assist.assist(frame,hands,slabel,sprob,args.static_threshold,reflected)
                         if corrected is not None:
                             choice=corrected
                     label,confidence,margin=top_prediction(dynamic,raw)
@@ -152,13 +155,18 @@ def run(args):
                     else:
                         header="NO NEW SDK ACTION"
                     def fmt(v):return "n/a" if v is None else f"{v:.2f}"
+                    static_line=f"Static MLP: {slabel} {sprob:.0%}"
+                    if corrected is not None:
+                        static_line=f"Static resolved: point | raw MLP: {slabel} {sprob:.0%}"
                     lines=[header,
-                           f"Static MLP: {slabel} {sprob:.0%}",
+                           static_line,
                            f"Dynamic GRU: {label} {confidence:.0%} (margin {margin:.0%})",
                            f"Grid {len(timeline.frames)}/{FRAMES} | input {fps:.1f} FPS | hands {max(actual,0)}",
                            f"Motion recent/full: {fmt(decision.recent)}/{fmt(decision.full)} palms",
                            decision.reason,
                            ("MUJOCO STATIC + WAVE | q quit" if args.sim else "MUJOCO WAVE ONLY | q quit") if simulation else "PREVIEW ONLY | q quit"]
+                    if reflected is not None:
+                        lines.append(f"Reflected MLP: {reflected[0]} {reflected[1]:.0%}")
                     if assist_status:
                         lines.append(assist_status)
                     if args.trial_label:
