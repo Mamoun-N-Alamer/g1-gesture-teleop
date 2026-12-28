@@ -1,0 +1,8 @@
+# Isolated Python 3.10–3.12 environment; do not install into the existing project venv.
+numpy==1.26.4
+scipy==1.13.1
+filterpy==1.4.5
+onnxruntime==1.20.1
+opencv-contrib-python==4.11.0.86
+mediapipe==0.10.21
+Pillow==11.3.0
