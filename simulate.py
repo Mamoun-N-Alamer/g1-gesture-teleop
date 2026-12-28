@@ -254,7 +254,8 @@ class G1:
         return self.data.qpos[2] < 0.45
 
 
-def run(address=ADDRESS, packet_check=check, dispatch=None):
+def run(address=ADDRESS, packet_check=check, dispatch=None, packet_handler=None):
+    """Launch the simulator; optional packet_handler owns raw UDP dispatch and replies."""
     robot = G1()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -271,9 +272,15 @@ def run(address=ADDRESS, packet_check=check, dispatch=None):
             last = now
             while True:  # handle every packet waiting
                 try:
-                    data = sock.recv(1024)
+                    if packet_handler is None:
+                        data = sock.recv(1024)
+                    else:
+                        data, peer = sock.recvfrom(4097)
                 except BlockingIOError:
                     break
+                if packet_handler is not None:
+                    packet_handler(robot, sock, peer, data)
+                    continue
                 message, reason = packet_check(data, time.time())
                 if message:
                     print(message["command"], message["hand"], flush=True)
