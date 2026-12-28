@@ -10,7 +10,7 @@ import numpy as np
 from mediapipe.tasks.python import vision
 from hagrid33 import detector, rgb_image, get_hands
 from camera_source import add_camera_arguments, open_source
-from gru10_features import (CAPTURE_CLASSES, ZENODO_CLASSES, FPS, FRAMES, SDK, Timeline, pack_hands,
+from gru10_features import (CLASSES, ZENODO_CLASSES, FPS, FRAMES, SDK, Timeline, pack_hands,
                             motion_stats, NumpyGRU, observed, save_clip)
 
 HERE = Path(__file__).resolve().parent
@@ -154,7 +154,7 @@ def run_camera(args):
                         if countdown is not None and now >= countdown:
                             record = Timeline()
                             countdown = None
-                            print(f"GO: {PROMPTS[args.label]}", flush=True)
+                            print(f"GO: {PROMPTS.get(args.label, 'Perform the previously reviewed native gesture.')}", flush=True)
                         if record is not None:
                             record.add(now,points)
                             clip = record.window()
@@ -227,7 +227,7 @@ def main():
         q = sp.add_parser(name)
         add_camera_arguments(q, allow_sdk=True)
         if name == "capture":
-            q.add_argument("--label",choices=CAPTURE_CLASSES,required=True)
+            q.add_argument("--label",choices=CLASSES,required=True,help="Native Zenodo labels require visual review first")
             q.add_argument("--group",required=True,help="Pseudonymous participant/session ID")
             q.add_argument("--count",type=int,default=20)
             q.add_argument("--data",type=Path,default=DATA)
