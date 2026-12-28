@@ -203,3 +203,22 @@ A temporary 120-frame 30 FPS AVI made from existing public upstream swipe demo
 footage successfully decoded into 40 samples with 39 tracked frames. This was
 only a decoder smoke test; it was not Zenodo footage, not used for training,
 and produced no reported recognition accuracy.
+
+### Duplicate landmark windows
+
+The trainer audits exact numerical landmark equality before fitting. Identical
+windows carrying the same participant ID and class count only once; duplicates
+with conflicting labels or participant IDs are excluded in their entirety
+from all splits. The original .npz files remain untouched, the held-out groups
+are unchanged, and minimum per-class counts still apply to the remaining
+unique data. The evaluation JSON records the number and paths of duplicates
+and their disposition under `duplicate_audit`. Exact numerical equality
+does not detect all near-duplicate videos.
+
+If an earlier trainer stopped at "duplicate landmark clip", pull the latest
+branch and repeat the training command in section 3. No dataset re-import
+is required.
+
+```bash
+~/g1-gru-env/bin/python -m unittest test_gru10_dedup -v
+```

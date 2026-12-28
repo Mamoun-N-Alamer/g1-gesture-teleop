@@ -28,33 +28,86 @@ class GRU(nn.Module):
         return self.out(self.drop(h[-1]))
 
 
+def clip_fingerprint(raw):
+    """Exact numerical equality, including absent-hand NaNs and signed zero.
+    No rounding or tolerance-based removal of independently recorded motion.
+    """
+    canonical = np.array(raw,dtype="<f4",order="C",copy=True)
+    canonical[np.isnan(canonical)] = np.nan
+    canonical[canonical == 0] = 0.
+    return hashlib.sha256(canonical.tobytes()).hexdigest()
+
+
+def unique_clips(root, val_groups, test_groups):
+    """Deduplicate before any group split is materialized.
+
+    Repetitions with the same group and label count once. If matching points
+    have inconsistent participant IDs or labels, exclude the entire cluster
+    (including every split's copy), so no disputed sample enters evaluation.
+    Never modify, rename or delete the original extracted .npz files.
+    """
+    buckets = {}
+    for file in sorted(root.rglob("*.npz")):
+        raw,label,group,source = read_clip(file)
+        key = clip_fingerprint(raw)
+        buckets.setdefault(key,[]).append((file,raw,label,group,source))
+    splits = {s:[] for s in ("train","validation","test")}
+    def which(group):
+        return "validation" if group in val_groups else "test" if group in test_groups else "train"
+    intended_classes = set()
+    report = {"input_clips":sum(map(len,buckets.values())),
+              "same_group_label_duplicates_removed":0,
+              "ambiguous_duplicate_clips_excluded":0,
+              "duplicate_clusters":[]}
+    for records in buckets.values():
+        intended_classes.update(r[2] for r in records)
+        if len(records)>1:
+            labels = {r[2] for r in records}
+            groups = {r[3] for r in records}
+            ambiguous = len(labels)>1 or len(groups)>1
+            report["duplicate_clusters"].append({
+                "disposition":"exclude_all" if ambiguous else "keep_first",
+                "reason":("conflicting labels or participant IDs" if ambiguous else
+                          "same participant and label"),
+                "files":[str(r[0].relative_to(root)) for r in records],
+                "labels":sorted(labels),"groups":sorted(groups),
+                "splits":sorted({which(g) for g in groups})})
+            if ambiguous:
+                report["ambiguous_duplicate_clips_excluded"]+=len(records)
+                continue
+            report["same_group_label_duplicates_removed"]+=len(records)-1
+        _,raw,label,group,source = records[0]
+        splits[which(group)].append((raw,label,group,source))
+    report["retained_clips"]=sum(map(len,splits.values()))
+    print(f"Landmark audit: {report['input_clips']} input, "
+          f"{report['same_group_label_duplicates_removed']} redundant copies skipped, "
+          f"{report['ambiguous_duplicate_clips_excluded']} ambiguous copies excluded, "
+          f"{report['retained_clips']} unique clips retained",flush=True)
+    if report["ambiguous_duplicate_clips_excluded"]:
+        print("WARNING: identical clips with different labels or participant IDs "
+              "were excluded from ALL splits to prevent evaluation leakage.",flush=True)
+    return splits,sorted(intended_classes),report
+
+
 def load_data(root, val_groups, test_groups):
     groups = set(val_groups) | set(test_groups)
     if set(val_groups)&set(test_groups) or not val_groups or not test_groups:
         raise ValueError("validation and test groups must be different and nonempty")
-    splits = {s:[] for s in ("train","validation","test")}
-    seen = {}
-    for file in sorted(root.rglob("*.npz")):
-        raw,label,group,source = read_clip(file)
-        key = hashlib.sha256(raw.tobytes()).hexdigest()
-        if key in seen:
-            raise ValueError(f"duplicate landmark clip {file} and {seen[key]}")
-        seen[key] = file
-        split = "validation" if group in val_groups else "test" if group in test_groups else "train"
-        splits[split].append((raw,label,group,source))
+    splits,classes,report = unique_clips(root,val_groups,test_groups)
     present = {r[2] for rows in splits.values() for r in rows}
     if not groups <= present:
-        raise ValueError(f"missing validation/test groups: {sorted(groups-present)}")
-    classes = sorted({r[1] for r in splits["train"]})
+        raise ValueError(f"missing validation/test groups after deduplication: {sorted(groups-present)}")
     if "neutral" not in classes or len(classes)<2:
         raise ValueError("training must contain neutral and >=1 motion class")
     for name,rows in splits.items():
         counts = Counter(r[1] for r in rows)
         minimum = 10 if name=="train" else 3
-        if set(counts)!=set(classes) or min(counts.values(),default=0)<minimum:
-            raise ValueError(f"{name}: need >= {minimum} real clips for EACH class {classes}; got {dict(counts)}")
+        insufficient = {label:counts[label] for label in classes if counts[label]<minimum}
+        if insufficient:
+            raise ValueError(f"{name}: need >= {minimum} unique real clips per class "
+                             f"after deduplication; insufficient: {insufficient}")
         print(f"{name}: {dict(counts)} | groups {sorted({r[2] for r in rows})}")
-    return splits,classes
+    return splits,classes,report
 
 
 def metrics(y,p,classes,threshold):
@@ -80,7 +133,7 @@ def run(args):
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     torch.set_num_threads(max(1,args.threads))
-    splits,classes=load_data(args.data,args.validation_group,args.test_group)
+    splits,classes,duplicate_report=load_data(args.data,args.validation_group,args.test_group)
     xy={}
     for name,rows in splits.items():
         xy[name]=(np.stack([features(r[0]) for r in rows]),
@@ -141,6 +194,7 @@ def run(args):
             "dataset":{n:{"counts":dict(Counter(r[1] for r in rows)),
                           "groups":sorted({r[2] for r in rows}),
                           "sources":dict(Counter(r[3] for r in rows))} for n,rows in splits.items()},
+            "duplicate_audit":duplicate_report,
             "validation":validation,"test":test,"numpy_export_error":error,
             "note":"Clip-level offline evaluation; not continuous camera false-trigger rate or robot readiness. Groups must represent real distinct people for subject-held-out claims."}
     report_path=output.with_suffix(".evaluation.json")
