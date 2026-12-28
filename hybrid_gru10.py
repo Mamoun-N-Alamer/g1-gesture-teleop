@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unified static MLP + 10Hz GRU command-candidate and guided live audit.
-NO robot motion, UDP, DDS control or simulation dispatch.
+Preview by default; optional wave-only local MuJoCo dispatch. No physical robot control.
 """
 import argparse
 import json
@@ -18,6 +18,7 @@ from gru10_features import CLASSES, FRAMES, Timeline, NumpyGRU, observed
 from gru10 import detect, display, preview_mapping
 from sdk_gesture_profile import candidate_for_frame
 from hybrid_gru10_logic import HybridGate,TrialMeter,top_prediction
+from hybrid_sim_wave import WaveSender,MIN_CONFIDENCE
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE/"dataset_experiments/gru10"
@@ -40,6 +41,8 @@ def run(args):
         raise ValueError("chosen native class is absent from this model")
     if args.trial_label and args.trial_label not in dynamic.classes:
         raise ValueError("trial label not in the trained model")
+    if args.sim_wave and "wave" not in dynamic.classes:
+        raise ValueError("simulation requires the learned wave class in the expanded model")
     static,_=load_bundle(args.static_model)
     gate=HybridGate(args.threshold,args.margin)
     timeline=Timeline()
@@ -62,7 +65,11 @@ def run(args):
     lines=["Waiting for landmarks"]
     event_text=""
     event_until=0.
+    sender=None
     try:
+        if args.sim_wave:
+            sender=WaveSender()
+            print("SIMULATION ONLY: learned GRU wave -> localhost MuJoCo; static actions not dispatched",flush=True)
         with detector(vision.RunningMode.VIDEO) as d:
             while True:
                 frame=source.read()
@@ -89,12 +96,19 @@ def run(args):
                                  [predict(static,[h],args.static_threshold) for h in hands])
                     choice=candidate_for_frame(hands,(slabel,sprob),individuals,args.static_threshold)
                     label,confidence,margin=top_prediction(dynamic,raw)
-                    decision=gate.step(now,raw,actual,choice,label,confidence,margin,mapping)
+                    # In wave-only simulation mode the static MLP remains visible,
+                    # but neither a static trigger nor another GRU class may latch
+                    # or command the simulated robot.
+                    gate_choice=None if args.sim_wave else choice
+                    gate_label=("neutral" if args.sim_wave and label!="wave" else label)
+                    decision=gate.step(now,raw,actual,gate_choice,gate_label,confidence,margin,mapping)
                     if decision.event is not None:
                         e=decision.event
                         event_text=f"EVENT: {e.name.upper()} ID {e.action_id} ({e.source})"
                         event_until=now+1.
                         print(event_text,flush=True)
+                        if sender is not None:
+                            sender.send_event(e)
                     if args.trial_label:
                         if countdown is not None and now>=countdown:
                             # The countdown provides neutral pre-roll; do not
@@ -131,7 +145,7 @@ def run(args):
                            f"Grid {len(timeline.frames)}/{FRAMES} | input {fps:.1f} FPS | hands {max(actual,0)}",
                            f"Motion recent/full: {fmt(decision.recent)}/{fmt(decision.full)} palms",
                            decision.reason,
-                           "PREVIEW ONLY | q quit"]
+                           "MUJOCO WAVE ONLY | q quit" if args.sim_wave else "PREVIEW ONLY | q quit"]
                     if args.trial_label:
                         if meter is not None:
                             prompt=f"GO {args.trial_label} | {max(0,args.trial_seconds-(now-meter.start)):.1f}s"
@@ -140,7 +154,8 @@ def run(args):
                         else:
                             prompt=f"{len(trials)}/{count} trials | SPACE start {args.trial_label}"
                         lines.append(prompt)
-                cv2.imshow("G1 hybrid 10Hz - NO ROBOT MOTION",display(frame,hands,lines))
+                shown=lines+[sender.poll()] if sender is not None else lines
+                cv2.imshow("G1 hybrid 10Hz - SIM ONLY" if args.sim_wave else "G1 hybrid 10Hz - NO ROBOT MOTION",display(frame,hands,shown))
                 key=cv2.waitKey(1)&0xff
                 if key==ord("q") or (args.trial_label and len(trials)>=count):
                     break
@@ -151,6 +166,8 @@ def run(args):
         try:
             source.close()
         finally:
+            if sender is not None:
+                sender.close()
             cv2.destroyAllWindows()
         if args.trial_label and trials:
             print(f"Live audit saved: {output}",flush=True)
@@ -165,6 +182,7 @@ def main():
     p.add_argument("--margin",type=float,default=.10)
     p.add_argument("--map-zenodo",action="append",default=[],
                    help="reviewed native ID=wave or ID=swipe_up (preview only)")
+    p.add_argument("--sim-wave",action="store_true",help="explicitly send learned wave events to localhost MuJoCo only")
     p.add_argument("--trial-label",choices=CLASSES)
     p.add_argument("--trial-count",type=int,default=10)
     p.add_argument("--trial-seconds",type=float,default=3.)
@@ -175,6 +193,8 @@ def main():
         not 0<=a.margin<=1 or a.trial_count<1 or not 2<=a.trial_seconds<=10 or
         (a.report and not a.trial_label)):
         p.error("invalid thresholds, trial settings or report")
+    if a.sim_wave and (a.trial_label or a.map_zenodo or a.threshold<MIN_CONFIDENCE):
+        p.error("--sim-wave uses the learned wave class only, threshold >= .80, without live audit or native mappings")
     try:
         run(a)
     except KeyboardInterrupt:

@@ -8,9 +8,9 @@ participant-held-out clip metrics from the laptop, not continuous event
 accuracy or robot readiness. The model stays unchanged.
 
 The original static HaGRID33 MLP and original `hagrid33.py` stay unchanged,
-as do the robot bridges and simulators. The new interface is a **candidate
-preview only**, with no SDK action, network command, or simulation dispatch.
-An SDK camera connection requests images only.
+as do the robot bridges and simulators. The new interface is a **candidate preview by default**, with no SDK action or
+network dispatch unless the explicit wave-only MuJoCo mode is requested. An
+SDK camera connection requests images only. See [HYBRID_MUJOCO.md](HYBRID_MUJOCO.md).
 
 ## 1. Free preview
 
@@ -144,6 +144,6 @@ per latch, re-arm, uncertain/missing tracking, unmapped native classes,
 timestamp/gap behavior and live audit scoring. They are not webcam or robot
 accuracy results. The operator's trained dynamic weights and cameras are
 not available in the execution environment; actual live camera validation
-is pending. Once native class semantics and measured live results are
-confirmed, connect only vetted candidates to an isolated MuJoCo listener.
+is pending. A separate [wave-only MuJoCo mode](HYBRID_MUJOCO.md) is available for testing
+the operator-trained wave class; it does not map native class IDs.
 The existing hardware bridge is not part of this experiment.
