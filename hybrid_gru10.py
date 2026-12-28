@@ -19,6 +19,7 @@ from gru10 import detect, display, preview_mapping
 from sdk_gesture_profile import candidate_for_frame
 from hybrid_gru10_logic import HybridGate,TrialMeter,top_prediction
 from hybrid_sim_wave import WaveSender,MIN_CONFIDENCE,STATIC_MOTIONS
+from point_assist import PointAssist
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE/"dataset_experiments/gru10"
@@ -67,7 +68,10 @@ def run(args):
     event_text=""
     event_until=0.
     sender=None
+    assist=None
     try:
+        if args.sim and not args.no_point_assist:
+            assist=PointAssist()
         if simulation:
             sender=WaveSender(include_static=args.sim)
             supported=" + six supported MLP commands" if args.sim else " only"
@@ -97,6 +101,11 @@ def run(args):
                     individuals=([ (slabel,sprob) ] if len(hands)==1 else
                                  [predict(static,[h],args.static_threshold) for h in hands])
                     choice=candidate_for_frame(hands,(slabel,sprob),individuals,args.static_threshold)
+                    assist_status=""
+                    if assist is not None:
+                        corrected,assist_status=assist.assist(frame,hands,slabel,sprob,args.static_threshold)
+                        if corrected is not None:
+                            choice=corrected
                     label,confidence,margin=top_prediction(dynamic,raw)
                     # Only native trained wave and explicitly supported MLP
                     # commands are allowed to latch in simulation modes.
@@ -150,6 +159,8 @@ def run(args):
                            f"Motion recent/full: {fmt(decision.recent)}/{fmt(decision.full)} palms",
                            decision.reason,
                            ("MUJOCO STATIC + WAVE | q quit" if args.sim else "MUJOCO WAVE ONLY | q quit") if simulation else "PREVIEW ONLY | q quit"]
+                    if assist_status:
+                        lines.append(assist_status)
                     if args.trial_label:
                         if meter is not None:
                             prompt=f"GO {args.trial_label} | {max(0,args.trial_seconds-(now-meter.start)):.1f}s"
@@ -189,6 +200,7 @@ def main():
     mode=p.add_mutually_exclusive_group()
     mode.add_argument("--sim-wave",action="store_true",help="send learned wave events to localhost MuJoCo only")
     mode.add_argument("--sim",action="store_true",help="send supported static gestures and learned wave to localhost MuJoCo")
+    p.add_argument("--no-point-assist",action="store_true",help="disable simulation-only mute/point context check")
     p.add_argument("--trial-label",choices=CLASSES)
     p.add_argument("--trial-count",type=int,default=10)
     p.add_argument("--trial-seconds",type=float,default=3.)

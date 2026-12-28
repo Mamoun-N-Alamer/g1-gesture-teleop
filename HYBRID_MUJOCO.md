@@ -53,6 +53,22 @@ another event too early, it receives a busy ACK rather than restarting the
 motion. A deliberate confirmed release can interrupt an active simulated motion
 after the recognizer has re-armed; it is not an emergency stop.
 
+### Raised index confused with mute
+
+The static MLP uses hand landmarks; a one-finger "shh" pose and pointing up
+can look nearly identical without face context. In combined simulation mode
+only, a confident MLP mute result may become an ID 23 POINT candidate if a
+single clearly raised, straight index is isolated from the other fingers
+and the hand is clearly separated from one detected frontal face. Keep your
+face visible and raise the finger beside it, away from the mouth. If the
+face is missing, close, or ambiguous, there is no override. Normal MLP
+one/point predictions work as before. The original MLP label and score
+remain visible; the contextual candidate uses that score for gating, not
+as a calibrated probability of point. The assist still requires the usual
+static hold and neutral re-arm. No camera images or face landmarks are
+stored; the OpenCV local cascade is used only for ambiguous simulation
+frames. Use `--no-point-assist` to disable the check.
+
 All other SDK candidates are still recognized but unavailable for dispatch.
 The preview displays `NO SIM MOTION` for unsupported static candidates.
 A single spread palm alone does not trigger a static action. Only the trained
@@ -67,7 +83,7 @@ interface). This changes the camera only.
 ## Tests and limitations
 
 ```bash
-python3 -m unittest test_hybrid_sim_wave test_hybrid_gru10 -v
+python3 -m unittest test_point_assist test_hybrid_sim_wave test_hybrid_gru10 -v
 python3 simulate_hybrid_gru10.py --test
 ```
 
